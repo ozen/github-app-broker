@@ -1,0 +1,51 @@
+# A systemd unit for the broker. It runs as its own user, so only it can read
+# the App's private key. iron-proxy's user joins the github-app-broker group
+# to reach the socket:
+#
+#   useradd --system --no-create-home --shell /usr/sbin/nologin github-app-broker
+#   usermod -aG github-app-broker iron-proxy
+#   install -d -m 0750 -o root -g github-app-broker /etc/github-app-broker
+#   install -m 0400 -o github-app-broker -g github-app-broker app.pem /etc/github-app-broker/agents.pem
+#
+# The configuration's listen is /run/github-app-broker/broker.sock, and its
+# socket_mode 0660. The broker also keeps broker.sock.lock there.
+
+[Unit]
+Description=GitHub App token broker for iron-proxy
+Documentation=https://github.com/ozen/github-app-broker
+After=network-online.target
+Wants=network-online.target
+Before=iron-proxy.service
+
+[Service]
+ExecStart=/usr/local/bin/github-app-broker -config /etc/github-app-broker/config.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+User=github-app-broker
+Group=github-app-broker
+RuntimeDirectory=github-app-broker
+RuntimeDirectoryMode=0750
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
