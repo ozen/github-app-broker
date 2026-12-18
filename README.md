@@ -289,6 +289,17 @@ real GitHub, with fake tokens, and checks how GitHub answers:
 IRON_PROXY_BIN=/path/to/iron-proxy go test -tags e2e ./e2e
 ```
 
+The live test uses a real App. It checks that a token reaches only its
+grant's repository and permissions, and that GitHub refuses it after the
+broker revokes it on a reload and on stop. It only reads. The App needs
+Contents and Pull requests read access on the repository, which should be
+private, since GitHub shows a public one to any token:
+
+```sh
+GAB_LIVE_CLIENT_ID=Iv23li... GAB_LIVE_KEY_FILE=/path/to/app.pem \
+GAB_LIVE_OWNER=owner GAB_LIVE_REPO=repo go test -tags live ./e2e
+```
+
 ## License
 
 [Apache License 2.0](LICENSE)
