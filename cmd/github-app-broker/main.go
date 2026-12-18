@@ -102,8 +102,12 @@ type daemon struct {
 	logger *slog.Logger
 	cfg    *config.Config
 	svc    *broker.Service
-	// retiring counts the revocations that reloads started.
-	retiring sync.WaitGroup
+	// revoking counts the revocations in flight. They retry until they
+	// succeed or revokeCtx ends, which cleanup does after revokeTimeout.
+	revoking      sync.WaitGroup
+	revokeCtx     context.Context
+	stopRevoking  context.CancelFunc
+	revokeTimeout time.Duration
 }
 
 func newDaemon(path string, opts broker.Options) (*daemon, error) {
@@ -114,18 +118,22 @@ func newDaemon(path string, opts broker.Options) (*daemon, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &daemon{
-		path:   path,
-		opts:   opts,
-		logger: opts.Logger,
-		cfg:    cfg,
-		svc:    broker.NewService(broker.New(cfg, opts)),
+		path:          path,
+		opts:          opts,
+		logger:        opts.Logger,
+		cfg:           cfg,
+		svc:           broker.NewService(broker.New(cfg, opts)),
+		revokeCtx:     ctx,
+		stopRevoking:  cancel,
+		revokeTimeout: revokeTimeout,
 	}, nil
 }
 
 // reload loads the configuration again, or keeps the current one if the new
-// one isn't valid. It revokes the tokens of grants that changed or left in
-// the background; cleanup waits for that.
+// one isn't valid. Grants that changed or left stop getting tokens at once;
+// their tokens are revoked in the background.
 func (d *daemon) reload() {
 	cfg, err := config.Load(d.path)
 	if err != nil {
@@ -135,26 +143,44 @@ func (d *daemon) reload() {
 	if cfg.Listen != d.cfg.Listen || cfg.Mode != d.cfg.Mode {
 		d.logger.Warn("listen and socket_mode change only on restart")
 	}
-	next, retire := d.svc.Broker().Next(cfg)
+	next, retired := d.svc.Broker().Next(cfg)
 	d.svc.SetBroker(next)
 	d.cfg = cfg
-	d.logger.Info("reloaded the configuration", "callers", len(cfg.Callers))
-	d.retiring.Add(1)
+	d.logger.Info("reloaded the configuration", "callers", len(cfg.Callers), "tokens_to_revoke", retired.Len())
+	d.revoke(retired)
+}
+
+func (d *daemon) revoke(retired *broker.Retired) {
+	if retired.Len() == 0 {
+		return
+	}
+	d.revoking.Add(1)
 	go func() {
-		defer d.retiring.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), revokeTimeout)
-		defer cancel()
-		retire(ctx)
+		defer d.revoking.Done()
+		if n := retired.Revoke(d.revokeCtx); n > 0 {
+			d.logger.Warn("some tokens weren't revoked; they expire within the hour", "tokens", n)
+		}
 	}()
 }
 
-// cleanup revokes every token that may still be valid: the current grants',
-// and those of grants that reloads retired.
+// cleanup stops every grant from getting tokens, then revokes every token
+// that may still be valid, including those of grants that reloads retired.
+// It gives up after revokeTimeout: revoking is best effort, and tokens it
+// can't revoke expire within the hour.
 func (d *daemon) cleanup() {
-	ctx, cancel := context.WithTimeout(context.Background(), revokeTimeout)
-	defer cancel()
-	d.svc.Broker().RevokeAll(ctx)
-	d.retiring.Wait()
+	d.revoke(d.svc.Broker().RetireAll())
+	done := make(chan struct{})
+	go func() {
+		d.revoking.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(d.revokeTimeout):
+		d.stopRevoking()
+		<-done
+	}
+	d.stopRevoking()
 }
 
 // stop lets requests in flight finish, up to stopTimeout.
@@ -174,7 +200,44 @@ func stop(server *grpc.Server) {
 // listenUnix listens on a Unix socket at path and sets its mode. It replaces
 // a socket that nothing listens on, as a crashed broker leaves behind, but
 // refuses to take over a live one or replace any other file.
+//
+// It holds an exclusive lock on path+".lock" for as long as the listener is
+// open, so that two brokers starting at once can't both find the socket stale
+// and remove the other's. The lock file stays, since removing it would bring
+// that race back.
 func listenUnix(path string, mode os.FileMode) (net.Listener, error) {
+	lock, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("another broker holds %s.lock", path)
+		}
+		return nil, fmt.Errorf("locking %s.lock: %w", path, err)
+	}
+	listener, err := listenUnlocked(path, mode)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return &lockedListener{Listener: listener, lock: lock}, nil
+}
+
+// lockedListener releases the socket's lock when it closes.
+type lockedListener struct {
+	net.Listener
+	lock *os.File
+}
+
+func (l *lockedListener) Close() error {
+	err := l.Listener.Close()
+	l.lock.Close()
+	return err
+}
+
+func listenUnlocked(path string, mode os.FileMode) (net.Listener, error) {
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode().Type() != os.ModeSocket {
 			return nil, fmt.Errorf("%s exists and is not a socket", path)

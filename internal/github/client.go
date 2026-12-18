@@ -66,8 +66,18 @@ func (e *APIError) Error() string {
 
 // IsNotFound reports whether err is a 404 from GitHub's API.
 func IsNotFound(err error) bool {
+	return hasStatus(err, http.StatusNotFound)
+}
+
+// IsUnauthorized reports whether err is a 401 from GitHub's API, as for a
+// token that has been revoked or has expired.
+func IsUnauthorized(err error) bool {
+	return hasStatus(err, http.StatusUnauthorized)
+}
+
+func hasStatus(err error, status int) bool {
 	var apiErr *APIError
-	return errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound
+	return errors.As(err, &apiErr) && apiErr.Status == status
 }
 
 // Client calls GitHub's REST API as a GitHub App.

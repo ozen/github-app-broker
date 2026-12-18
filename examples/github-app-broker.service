@@ -8,7 +8,7 @@
 #   install -m 0400 -o github-app-broker -g github-app-broker app.pem /etc/github-app-broker/agents.pem
 #
 # The configuration's listen is /run/github-app-broker/broker.sock, and its
-# socket_mode 0660.
+# socket_mode 0660. The broker also keeps broker.sock.lock there.
 
 [Unit]
 Description=GitHub App token broker for iron-proxy

@@ -109,6 +109,10 @@ type fakeGitHub struct {
 	mints    []mintRequest
 	revoked  []string
 	failMint bool
+	// onRevoke, if set, answers revocations: it returns the status code,
+	// and may block.
+	onRevoke func(token string) int
+	attempts []string
 }
 
 func newFakeGitHub(t *testing.T, clk *clock) *fakeGitHub {
@@ -143,10 +147,21 @@ func newFakeGitHub(t *testing.T, clk *clock) *fakeGitHub {
 		fmt.Fprintf(w, `{"token":"ghs_%d","expires_at":%q}`, len(f.mints), clk.Now().Add(time.Hour).Format(time.RFC3339))
 	})
 	mux.HandleFunc("DELETE /installation/token", func(w http.ResponseWriter, r *http.Request) {
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		f.mu.Lock()
-		f.revoked = append(f.revoked, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		f.attempts = append(f.attempts, token)
+		hook := f.onRevoke
 		f.mu.Unlock()
-		w.WriteHeader(http.StatusNoContent)
+		status := http.StatusNoContent
+		if hook != nil {
+			status = hook(token)
+		}
+		if status == http.StatusNoContent {
+			f.mu.Lock()
+			f.revoked = append(f.revoked, token)
+			f.mu.Unlock()
+		}
+		w.WriteHeader(status)
 	})
 	f.srv = httptest.NewTLSServer(mux)
 	t.Cleanup(f.srv.Close)
@@ -169,6 +184,18 @@ func (f *fakeGitHub) revokedTokens() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Sorted(slices.Values(f.revoked))
+}
+
+func (f *fakeGitHub) setOnRevoke(hook func(token string) int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onRevoke = hook
+}
+
+func (f *fakeGitHub) attemptCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.attempts)
 }
 
 // loadConfig writes the configuration and its files and parses it.
@@ -437,8 +464,10 @@ func TestRetiringRevokesReplacedTokens(t *testing.T) {
         repositories: [sidepulse, devtools]
         permissions: {contents: write, pull_requests: write}
 `, "", 1)
-	_, retire := b.Next(loadConfig(t, f, withoutDev1))
-	retire(context.Background())
+	_, retired := b.Next(loadConfig(t, f, withoutDev1))
+	if n := retired.Revoke(context.Background()); n != 0 {
+		t.Errorf("Revoke gave up on %d tokens", n)
+	}
 	if got := f.revokedTokens(); !slices.Equal(got, []string{"ghs_1", "ghs_2"}) {
 		t.Errorf("revoked = %v, want the replaced token and the current one", got)
 	}
@@ -449,9 +478,119 @@ func TestRetiringRevokesReplacedTokens(t *testing.T) {
 	clk.Advance(51 * time.Minute)
 	b.Decide(context.Background(), req) // ghs_2
 	clk.Advance(10 * time.Minute)       // ghs_1 has expired
-	b.RevokeAll(context.Background())
+	b.RetireAll().Revoke(context.Background())
 	if got := f.revokedTokens(); !slices.Equal(got, []string{"ghs_2"}) {
 		t.Errorf("revoked = %v, want only the current token", got)
+	}
+}
+
+// twoTokens gives dev1 and dev2 a token each, ghs_1 and then ghs_2, a minute
+// apart. ghs_2 expires last, so it is revoked first.
+func twoTokens(t *testing.T, b *Broker, clk *clock) {
+	t.Helper()
+	for _, req := range []Request{
+		get("api.github.com", "/graphql", dev1Addr),
+		get("api.github.com", "/graphql", otherAddr, "Bearer "+dev2Token),
+	} {
+		if d := b.Decide(context.Background(), req); d.Action != Inject {
+			t.Fatalf("decision = %+v, want a token", d)
+		}
+		clk.Advance(time.Minute)
+	}
+}
+
+func shortRetries(t *testing.T) {
+	t.Helper()
+	old := revokeRetryBase
+	revokeRetryBase = 5 * time.Millisecond
+	t.Cleanup(func() { revokeRetryBase = old })
+}
+
+func TestRevokeRunsInParallel(t *testing.T) {
+	b, f, clk := newBroker(t)
+	twoTokens(t, b, clk)
+	release := make(chan struct{})
+	f.setOnRevoke(func(token string) int {
+		if token == "ghs_2" {
+			<-release
+		}
+		return http.StatusNoContent
+	})
+	done := make(chan int)
+	go func() { done <- b.RetireAll().Revoke(context.Background()) }()
+
+	// ghs_1 is revoked while GitHub is still busy with ghs_2, which went
+	// first.
+	deadline := time.Now().Add(5 * time.Second)
+	for !slices.Contains(f.revokedTokens(), "ghs_1") {
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatal("ghs_1 wasn't revoked while ghs_2's revocation hung")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(release)
+	if n := <-done; n != 0 {
+		t.Errorf("Revoke gave up on %d tokens", n)
+	}
+	if got := f.revokedTokens(); !slices.Equal(got, []string{"ghs_1", "ghs_2"}) {
+		t.Errorf("revoked = %v", got)
+	}
+}
+
+func TestRevokeRetries(t *testing.T) {
+	shortRetries(t)
+	b, f, clk := newBroker(t)
+	twoTokens(t, b, clk)
+	var mu sync.Mutex
+	failures := 2
+	f.setOnRevoke(func(token string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		if token == "ghs_1" && failures > 0 {
+			failures--
+			return http.StatusBadGateway
+		}
+		return http.StatusNoContent
+	})
+	if n := b.RetireAll().Revoke(context.Background()); n != 0 {
+		t.Errorf("Revoke gave up on %d tokens", n)
+	}
+	if got, attempts := f.revokedTokens(), f.attemptCount(); !slices.Equal(got, []string{"ghs_1", "ghs_2"}) || attempts != 4 {
+		t.Errorf("revoked = %v after %d attempts, want both after 4", got, attempts)
+	}
+}
+
+func TestRevokeGivesUpWhenTheContextEnds(t *testing.T) {
+	shortRetries(t)
+	b, f, clk := newBroker(t)
+	twoTokens(t, b, clk)
+	f.setOnRevoke(func(token string) int {
+		if token == "ghs_1" {
+			return http.StatusInternalServerError
+		}
+		return http.StatusNoContent
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if n := b.RetireAll().Revoke(ctx); n != 1 {
+		t.Errorf("Revoke gave up on %d tokens, want 1", n)
+	}
+	if got := f.revokedTokens(); !slices.Equal(got, []string{"ghs_2"}) {
+		t.Errorf("revoked = %v, want the token GitHub accepted revoking", got)
+	}
+}
+
+func TestRevokeTreatsUnauthorizedAsDone(t *testing.T) {
+	shortRetries(t)
+	b, f, clk := newBroker(t)
+	twoTokens(t, b, clk)
+	f.setOnRevoke(func(string) int { return http.StatusUnauthorized })
+	if n := b.RetireAll().Revoke(context.Background()); n != 0 {
+		t.Errorf("Revoke gave up on %d tokens", n)
+	}
+	if attempts := f.attemptCount(); attempts != 2 {
+		t.Errorf("attempts = %d, want one per token", attempts)
 	}
 }
 
@@ -479,9 +618,21 @@ func TestNextKeepsUnchangedGrantsAndRevokesTheRest(t *testing.T) {
         repositories: [sidepulse]
         permissions: {contents: read}
 `, 1)
-	next, retire := b.Next(loadConfig(t, f, changed))
-	retire(context.Background())
+	next, retired := b.Next(loadConfig(t, f, changed))
 
+	// The old broker may still be finishing requests. The removed grant was
+	// retired by Next, before any revocation: it creates no new token.
+	d := b.Decide(context.Background(), dev2)
+	if d.Action != Reject || !strings.Contains(d.Message, "configuration changed") {
+		t.Errorf("old broker decision = %+v, want a rejection", d)
+	}
+	if _, mints, _ := f.counts(); mints != 2 {
+		t.Errorf("mints = %d, want no new token for the removed grant", mints)
+	}
+
+	if n := retired.Revoke(context.Background()); n != 0 {
+		t.Errorf("Revoke gave up on %d tokens", n)
+	}
 	if got := f.revokedTokens(); !slices.Equal(got, []string{"ghs_2"}) {
 		t.Fatalf("revoked = %v, want only ozen-org's token", got)
 	}
@@ -491,14 +642,8 @@ func TestNextKeepsUnchangedGrantsAndRevokesTheRest(t *testing.T) {
 	if d := next.Decide(context.Background(), dev2); d.Authorization != "Bearer ghs_3" {
 		t.Errorf("dev2 GraphQL token after reload = %q, want a new token for its only grant", d.Authorization)
 	}
-	// The old broker may still be finishing requests; its retired grant
-	// creates no new token.
-	d := b.Decide(context.Background(), dev2)
-	if d.Action != Reject || !strings.Contains(d.Message, "configuration changed") {
-		t.Errorf("old broker decision = %+v, want a rejection", d)
-	}
 
-	next.RevokeAll(context.Background())
+	next.RetireAll().Revoke(context.Background())
 	if _, _, revoked := f.counts(); revoked != 3 {
 		t.Errorf("revoked %d tokens in all, want 3", revoked)
 	}

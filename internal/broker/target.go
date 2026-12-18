@@ -100,17 +100,17 @@ func parseTarget(style pathStyle, escapedPath string) target {
 
 // pathSegments splits an escaped path and decodes each segment. It fails on
 // invalid escapes, empty segments other than a trailing slash's, dot
-// segments, and segments that decode to a slash or backslash. The root path
-// is one empty segment.
+// segments, and segments that decode to a slash or backslash. The root path,
+// and only it, is one empty segment.
 func pathSegments(escapedPath string) ([]string, bool) {
+	if escapedPath == "/" {
+		return []string{""}, true
+	}
 	rest, ok := strings.CutPrefix(escapedPath, "/")
 	if !ok {
 		return nil, false
 	}
 	segs := strings.Split(strings.TrimSuffix(rest, "/"), "/")
-	if len(segs) == 1 && segs[0] == "" {
-		return segs, true
-	}
 	for i, s := range segs {
 		decoded, err := url.PathUnescape(s)
 		if err != nil || decoded == "" || decoded == "." || decoded == ".." || strings.ContainsAny(decoded, `/\`) {

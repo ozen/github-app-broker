@@ -58,7 +58,9 @@ A token goes only into a request that reached iron-proxy over TLS for the
 same host. iron-proxy forwards a plain-HTTP request unencrypted, so such a
 request is forwarded without credentials, and GitHub redirects it to HTTPS.
 Requests to other hosts, and the CONNECT requests that open iron-proxy's
-tunnels, are left alone.
+tunnels, are left alone. A request with no headers but credentials is
+rejected with 400: iron-proxy keeps a request's original headers when the
+broker returns none, so they can't all be removed.
 
 Tokens are created on first use, cached, and replaced 10 minutes before they
 expire. If GitHub fails to create a new one, the current token is used until
@@ -87,8 +89,11 @@ the annotations or in the broker's logs.
   looks up the App's installation on each grant's owner and checks that it
   belongs to that owner, so a grant can't reach another account's
   repositories, even after a repository moves.
-- **Tokens don't outlive their grants.** Removing or changing a grant revokes
-  every token it created that may still be valid.
+- **Tokens don't outlive their grants, as far as GitHub allows.** Removing or
+  changing a grant stops it from getting tokens at once, and revokes every
+  token it created that may still be valid. Revoking is retried until GitHub
+  confirms it or the token expires, so a token outlives its grant only while
+  GitHub's API is failing, and at most by the hour a token lasts.
 
 What it doesn't do:
 
@@ -205,15 +210,19 @@ iron-proxy's user in the socket's group. [`examples/`](examples/) has a
 systemd unit.
 
 - **SIGHUP** reloads the configuration. Grants that didn't change keep their
-  tokens. The tokens of grants that changed or were removed are revoked on
-  GitHub at once, including replaced tokens that are still valid. An invalid
-  new configuration is logged and ignored.
+  tokens. Grants that changed or were removed stop getting tokens at once,
+  and their tokens, including replaced ones that are still valid, are
+  revoked in the background. An invalid new configuration is logged and
+  ignored.
 - **SIGTERM** stops the broker after requests in flight. It revokes all its
-  tokens, and waits for revocations a reload started, before it exits. It
-  does the same if the server fails.
+  tokens, including those a reload is still revoking, for up to 10 seconds,
+  and logs any it couldn't revoke; those expire within the hour. It does the
+  same if the server fails.
 
-The broker replaces a socket left behind by one that crashed, but refuses to
-start while another process is listening on it.
+While it runs, the broker holds a lock on `SOCKET.lock` next to the socket.
+It replaces a socket left behind by one that crashed, but refuses to start
+while another broker holds the lock or another process listens on the
+socket.
 
 ### 4. Configure iron-proxy
 

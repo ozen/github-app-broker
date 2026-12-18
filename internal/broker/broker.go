@@ -132,9 +132,10 @@ func New(cfg *config.Config, opts Options) *Broker {
 }
 
 // Next builds the broker for a new configuration. Grants that didn't change
-// keep their cached tokens. The returned function revokes the tokens of the
-// grants that changed or left, and stops them from creating new ones.
-func (b *Broker) Next(cfg *config.Config) (*Broker, func(context.Context)) {
+// keep their cached tokens. Grants that changed or left are retired before
+// Next returns, so no request, even one still in flight on b, gets a token
+// for them any more. Their tokens are returned for revoking.
+func (b *Broker) Next(cfg *config.Config) (*Broker, *Retired) {
 	next := New(cfg, b.opts)
 	old := map[string]*tokenCache{}
 	for _, g := range b.grants() {
@@ -146,38 +147,110 @@ func (b *Broker) Next(cfg *config.Config) (*Broker, func(context.Context)) {
 			delete(old, g.fingerprint)
 		}
 	}
-	return next, func(ctx context.Context) {
-		for _, cache := range old {
-			b.retire(ctx, cache)
-		}
-	}
+	return next, b.retire(slices.Collect(maps.Values(old)))
 }
 
-// RevokeAll revokes every token the broker created that may still be valid,
-// as when it stops.
-func (b *Broker) RevokeAll(ctx context.Context) {
+// RetireAll stops every grant from creating tokens, as when the broker stops,
+// and returns the tokens that may still be valid for revoking.
+func (b *Broker) RetireAll() *Retired {
+	var caches []*tokenCache
 	for _, g := range b.grants() {
-		b.retire(ctx, g.cache)
+		caches = append(caches, g.cache)
 	}
+	return b.retire(caches)
 }
 
-// retire revokes a cache's current and superseded tokens and stops it from
-// creating new ones.
-func (b *Broker) retire(ctx context.Context, cache *tokenCache) {
-	cache.mu.Lock()
-	tokens := append(slices.Clone(cache.superseded), cache.token)
-	cache.token = github.Token{}
-	cache.superseded = nil
-	cache.retired = true
-	cache.mu.Unlock()
+// retire marks caches retired and collects their current and superseded
+// tokens that haven't expired, newest first: those would stay valid longest.
+func (b *Broker) retire(caches []*tokenCache) *Retired {
+	r := &Retired{gh: b.gh, logger: b.opts.Logger, now: b.opts.Now}
 	now := b.opts.Now()
-	for _, tok := range tokens {
-		if tok.Value == "" || !tok.ExpiresAt.After(now) {
-			continue
+	for _, cache := range caches {
+		cache.mu.Lock()
+		for _, tok := range append(slices.Clone(cache.superseded), cache.token) {
+			if tok.Value != "" && tok.ExpiresAt.After(now) {
+				r.tokens = append(r.tokens, tok)
+			}
 		}
-		if err := b.gh.RevokeToken(ctx, tok.Value); err != nil {
-			b.opts.Logger.Warn("could not revoke a token; it expires on its own", "expires_at", tok.ExpiresAt, "error", err)
+		cache.token = github.Token{}
+		cache.superseded = nil
+		cache.retired = true
+		cache.mu.Unlock()
+	}
+	slices.SortFunc(r.tokens, func(x, y github.Token) int { return y.ExpiresAt.Compare(x.ExpiresAt) })
+	return r
+}
+
+const (
+	// maxParallelRevocations caps the revocations sent to GitHub at once.
+	maxParallelRevocations = 8
+	// revokeAttemptTimeout caps one revocation request.
+	revokeAttemptTimeout = 10 * time.Second
+	// revokeRetryMax caps the wait between attempts to revoke one token.
+	revokeRetryMax = time.Minute
+)
+
+// revokeRetryBase is the first wait before retrying a failed revocation.
+// Tests shorten it.
+var revokeRetryBase = time.Second
+
+// Retired holds tokens of retired grants until they are revoked.
+type Retired struct {
+	gh     *github.Client
+	logger *slog.Logger
+	now    func() time.Time
+	tokens []github.Token
+}
+
+// Len returns the number of tokens to revoke.
+func (r *Retired) Len() int {
+	return len(r.tokens)
+}
+
+// Revoke revokes the tokens, several at a time. It retries each failed
+// revocation, waiting longer each time, until GitHub stops accepting the
+// token, the token expires, or ctx ends. It returns how many tokens it gave
+// up on; those stay valid until they expire, within the hour.
+func (r *Retired) Revoke(ctx context.Context) int {
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	failed := 0
+	slots := make(chan struct{}, maxParallelRevocations)
+	for _, tok := range r.tokens {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			if !r.revoke(ctx, tok) {
+				mu.Lock()
+				failed++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return failed
+}
+
+func (r *Retired) revoke(ctx context.Context, tok github.Token) bool {
+	wait := revokeRetryBase
+	for {
+		attempt, cancel := context.WithTimeout(ctx, revokeAttemptTimeout)
+		err := r.gh.RevokeToken(attempt, tok.Value)
+		cancel()
+		// GitHub answers 401 for a token it no longer accepts.
+		if err == nil || github.IsUnauthorized(err) || !r.now().Before(tok.ExpiresAt) {
+			return true
 		}
+		select {
+		case <-ctx.Done():
+			r.logger.Warn("gave up revoking a token; it expires on its own", "expires_at", tok.ExpiresAt, "error", err)
+			return false
+		case <-time.After(wait):
+		}
+		r.logger.Warn("retrying the revocation of a token", "expires_at", tok.ExpiresAt, "error", err)
+		wait = min(2*wait, revokeRetryMax)
 	}
 }
 

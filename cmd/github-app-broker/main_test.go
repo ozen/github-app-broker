@@ -108,35 +108,44 @@ const dev2Caller = `
       - {app: agents, owner: ozen, repositories: [devtools], permissions: {contents: write}}
 `
 
-// TestCleanupWaitsForReloadRevocations removes a grant, then stops at once.
-// GitHub is slow to revoke the removed grant's token, and stopping must wait
-// for it.
-func TestCleanupWaitsForReloadRevocations(t *testing.T) {
-	var mu sync.Mutex
-	var minted, revoked []string
+// testDaemon runs a daemon against a fake GitHub. revoke answers each
+// revocation with a status code, and may block.
+type testDaemon struct {
+	*daemon
+	write func(conf string)
+
+	mu      sync.Mutex
+	revoked []string
+}
+
+func newTestDaemon(t *testing.T, revoke func(token string) int) *testDaemon {
+	t.Helper()
+	td := &testDaemon{}
+	minted := 0
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/{owner}/{repo}/installation", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"id":42,"account":{"login":"ozen"}}`)
 	})
 	mux.HandleFunc("POST /app/installations/42/access_tokens", func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		minted = append(minted, fmt.Sprintf("ghs_%d", len(minted)+1))
+		td.mu.Lock()
+		minted++
+		n := minted
+		td.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
-		fmt.Fprintf(w, `{"token":%q,"expires_at":%q}`, minted[len(minted)-1], time.Now().Add(time.Hour).Format(time.RFC3339))
+		fmt.Fprintf(w, `{"token":"ghs_%d","expires_at":%q}`, n, time.Now().Add(time.Hour).Format(time.RFC3339))
 	})
 	mux.HandleFunc("DELETE /installation/token", func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if token == "ghs_2" {
-			time.Sleep(300 * time.Millisecond)
+		status := revoke(token)
+		if status == http.StatusNoContent {
+			td.mu.Lock()
+			td.revoked = append(td.revoked, token)
+			td.mu.Unlock()
 		}
-		mu.Lock()
-		revoked = append(revoked, token)
-		mu.Unlock()
-		w.WriteHeader(http.StatusNoContent)
+		w.WriteHeader(status)
 	})
 	github := httptest.NewTLSServer(mux)
-	defer github.Close()
+	t.Cleanup(github.Close)
 
 	dir := t.TempDir()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -148,32 +157,89 @@ func TestCleanupWaitsForReloadRevocations(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "config.yaml")
-	write := func(conf string) {
+	td.write = func(conf string) {
 		t.Helper()
 		if err := os.WriteFile(path, []byte(fmt.Sprintf(conf, github.URL)), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write(daemonConfig + dev2Caller)
-	d, err := newDaemon(path, broker.Options{HTTPClient: github.Client()})
+	td.write(daemonConfig + dev2Caller)
+	td.daemon, err = newDaemon(path, broker.Options{HTTPClient: github.Client()})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// dev1 gets ghs_1 and dev2 ghs_2.
 	for _, addr := range []string{"10.20.30.11:1", "10.20.30.12:1"} {
 		req := broker.Request{Method: "GET", Host: "api.github.com", URL: "/graphql", SNI: "api.github.com", RemoteAddr: addr}
-		if dec := d.svc.Broker().Decide(context.Background(), req); dec.Action != broker.Inject {
+		if dec := td.svc.Broker().Decide(context.Background(), req); dec.Action != broker.Inject {
 			t.Fatalf("decision for %s = %+v, want a token", addr, dec)
 		}
 	}
+	return td
+}
 
-	write(daemonConfig) // dev2, and its token ghs_2, leave
-	d.reload()
-	d.cleanup()
+func (td *testDaemon) revokedTokens() []string {
+	td.mu.Lock()
+	defer td.mu.Unlock()
+	return slices.Sorted(slices.Values(td.revoked))
+}
 
-	mu.Lock()
-	defer mu.Unlock()
-	slices.Sort(revoked)
-	if !slices.Equal(revoked, []string{"ghs_1", "ghs_2"}) {
-		t.Errorf("revoked = %v, want both tokens revoked before cleanup returns", revoked)
+// TestCleanupWaitsForReloadRevocations removes a grant, then stops at once.
+// GitHub is slow to revoke the removed grant's token, and stopping must wait
+// for it.
+func TestCleanupWaitsForReloadRevocations(t *testing.T) {
+	td := newTestDaemon(t, func(token string) int {
+		if token == "ghs_2" {
+			time.Sleep(300 * time.Millisecond)
+		}
+		return http.StatusNoContent
+	})
+	td.write(daemonConfig) // dev2, and its token ghs_2, leave
+	td.reload()
+	td.cleanup()
+	if got := td.revokedTokens(); !slices.Equal(got, []string{"ghs_1", "ghs_2"}) {
+		t.Errorf("revoked = %v, want both tokens revoked before cleanup returns", got)
 	}
+}
+
+// TestCleanupGivesUp checks that stopping doesn't hang while GitHub keeps
+// failing, and still revokes what it can.
+func TestCleanupGivesUp(t *testing.T) {
+	td := newTestDaemon(t, func(token string) int {
+		if token == "ghs_2" {
+			return http.StatusBadGateway
+		}
+		return http.StatusNoContent
+	})
+	td.revokeTimeout = 200 * time.Millisecond
+	start := time.Now()
+	td.cleanup()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("cleanup took %v, want it to give up after about %v", elapsed, td.revokeTimeout)
+	}
+	if got := td.revokedTokens(); !slices.Equal(got, []string{"ghs_1"}) {
+		t.Errorf("revoked = %v, want the token GitHub accepted revoking", got)
+	}
+}
+
+func TestListenUnixRefusesWhileAnotherBrokerHoldsTheLock(t *testing.T) {
+	path := filepath.Join(shortTempDir(t), "broker.sock")
+	first, err := listenUnix(path, 0o660)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Even with the socket file gone, as when a second broker races to
+	// replace it, the lock keeps the second one out.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := listenUnix(path, 0o660); err == nil || !strings.Contains(err.Error(), "another broker holds") {
+		t.Fatalf("err = %v, want a refusal", err)
+	}
+	first.Close()
+	second, err := listenUnix(path, 0o660)
+	if err != nil {
+		t.Fatalf("after the first broker closed: %v", err)
+	}
+	second.Close()
 }

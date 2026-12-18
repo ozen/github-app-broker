@@ -36,6 +36,9 @@ func TestParseTarget(t *testing.T) {
 		{apiPaths, "/graphql", account},
 		{apiPaths, "/user", account},
 		{apiPaths, "/", account},
+		{apiPaths, "//", target{}},
+		{apiPaths, "///", target{}},
+		{apiPaths, "/graphql/", account},
 		{apiPaths, "//graphql", target{}},
 		{apiPaths, "graphql", target{}},
 	}
