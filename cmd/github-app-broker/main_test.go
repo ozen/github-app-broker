@@ -113,6 +113,8 @@ const dev2Caller = `
 type testDaemon struct {
 	*daemon
 	write func(conf string)
+	// mintHook, if set, runs before the nth token is created, and may block.
+	mintHook func(n int)
 
 	mu      sync.Mutex
 	revoked []string
@@ -130,7 +132,11 @@ func newTestDaemon(t *testing.T, revoke func(token string) int) *testDaemon {
 		td.mu.Lock()
 		minted++
 		n := minted
+		hook := td.mintHook
 		td.mu.Unlock()
+		if hook != nil {
+			hook(n)
+		}
 		w.WriteHeader(http.StatusCreated)
 		fmt.Fprintf(w, `{"token":"ghs_%d","expires_at":%q}`, n, time.Now().Add(time.Hour).Format(time.RFC3339))
 	})
@@ -219,6 +225,56 @@ func TestCleanupGivesUp(t *testing.T) {
 	}
 	if got := td.revokedTokens(); !slices.Equal(got, []string{"ghs_1"}) {
 		t.Errorf("revoked = %v, want the token GitHub accepted revoking", got)
+	}
+}
+
+// TestCleanupDoesntWaitForATokenBeingCreated stops while a token is being
+// created for a third caller, which may happen when the server fails.
+func TestCleanupDoesntWaitForATokenBeingCreated(t *testing.T) {
+	td := newTestDaemon(t, func(string) int { return http.StatusNoContent })
+	td.write(daemonConfig + dev2Caller + `
+  dev3:
+    sources: [10.20.30.13]
+    grants:
+      - {app: agents, owner: ozen, repositories: [infra], permissions: {contents: read}}
+`)
+	td.reload()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	// Release the creation eventually, so that a broken cleanup fails the
+	// test instead of hanging it.
+	safety := time.AfterFunc(5*time.Second, unblock)
+	defer safety.Stop()
+	defer unblock()
+	td.mu.Lock()
+	td.mintHook = func(n int) {
+		if n == 3 {
+			close(entered)
+			<-release
+		}
+	}
+	td.mu.Unlock()
+	creating := make(chan broker.Decision, 1)
+	go func() {
+		req := broker.Request{Method: "GET", Host: "api.github.com", URL: "/graphql", SNI: "api.github.com", RemoteAddr: "10.20.30.13:1"}
+		creating <- td.svc.Broker().Decide(context.Background(), req)
+	}()
+	<-entered
+
+	td.revokeTimeout = 200 * time.Millisecond
+	td.revokeGrace = 200 * time.Millisecond
+	start := time.Now()
+	td.cleanup()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("cleanup took %v, waiting for the token being created", elapsed)
+	}
+	if got := td.revokedTokens(); !slices.Equal(got, []string{"ghs_1", "ghs_2"}) {
+		t.Errorf("revoked = %v, want the other callers' tokens", got)
+	}
+	unblock()
+	if d := <-creating; d.Action != broker.Reject {
+		t.Errorf("decision for the token created while stopping = %+v, want a rejection", d)
 	}
 }
 

@@ -665,15 +665,57 @@ callers:
 		t.Errorf("dev2's decision after its grant was removed = %+v, want a rejection", d)
 	}
 
+	// dev2's token is revoked while dev1's is still being created.
+	revoking := make(chan int)
+	go func() { revoking <- retired.Revoke(context.Background()) }()
+	waitFor(t, func() bool { return slices.Contains(f.revokedTokens(), "ghs_1") }, func() { close(release) },
+		"dev2's token waited for dev1's to be created")
+
 	close(release)
 	if d := <-creating; d.Action != Reject || d.Annotations["reason"] != "token_unavailable" {
 		t.Errorf("decision for the token created during retirement = %+v, want a rejection", d)
 	}
-	if n := retired.Revoke(context.Background()); n != 0 {
+	if n := <-revoking; n != 0 {
 		t.Errorf("Revoke gave up on %d tokens", n)
 	}
 	if got := f.revokedTokens(); !slices.Equal(got, []string{"ghs_1", "ghs_2"}) {
 		t.Errorf("revoked = %v, want the token created during retirement too", got)
+	}
+}
+
+// TestRevokeSkipsTokensThatExpireWhileWaiting checks that a token that
+// expires while it waits for a revocation slot isn't sent to GitHub.
+func TestRevokeSkipsTokensThatExpireWhileWaiting(t *testing.T) {
+	b, f, clk := newBroker(t)
+	release := make(chan struct{})
+	f.setOnRevoke(func(token string) int {
+		if strings.HasPrefix(token, "slow") {
+			<-release
+		}
+		return http.StatusNoContent
+	})
+	var slow []string
+	for i := range maxParallelRevocations {
+		slow = append(slow, fmt.Sprintf("slow%d", i))
+	}
+	// The slow tokens are created later, so they expire after "soon".
+	soon := retiredTokens(b, clk, b.revokeSlots, "soon")
+	clk.Advance(30 * time.Minute)
+	first := make(chan int)
+	go func() { first <- retiredTokens(b, clk, b.revokeSlots, slow...).Revoke(context.Background()) }()
+	waitFor(t, func() bool { return f.attemptCount() == maxParallelRevocations }, func() { close(release) },
+		"the slow revocations didn't start")
+
+	second := make(chan int)
+	go func() { second <- soon.Revoke(context.Background()) }()
+	time.Sleep(100 * time.Millisecond) // "soon" now waits for a slot
+	clk.Advance(31 * time.Minute)      // and expires
+	close(release)
+	if <-first != 0 || <-second != 0 {
+		t.Errorf("some revocations failed")
+	}
+	if n := f.attemptCount(); n != maxParallelRevocations {
+		t.Errorf("%d revocations sent, want none for the expired token", n)
 	}
 }
 

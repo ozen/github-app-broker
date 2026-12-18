@@ -30,6 +30,9 @@ const (
 	defaultConfig = "/etc/github-app-broker/config.yaml"
 	stopTimeout   = 10 * time.Second
 	revokeTimeout = 10 * time.Second
+	// revokeGrace is how long cleanup waits, after cancelling revocations,
+	// for them to finish.
+	revokeGrace = 2 * time.Second
 )
 
 func main() {
@@ -108,6 +111,7 @@ type daemon struct {
 	revokeCtx     context.Context
 	stopRevoking  context.CancelFunc
 	revokeTimeout time.Duration
+	revokeGrace   time.Duration
 }
 
 func newDaemon(path string, opts broker.Options) (*daemon, error) {
@@ -128,6 +132,7 @@ func newDaemon(path string, opts broker.Options) (*daemon, error) {
 		revokeCtx:     ctx,
 		stopRevoking:  cancel,
 		revokeTimeout: revokeTimeout,
+		revokeGrace:   revokeGrace,
 	}, nil
 }
 
@@ -165,8 +170,10 @@ func (d *daemon) revoke(retired *broker.Retired) {
 
 // cleanup stops every grant from getting tokens, then revokes every token
 // that may still be valid, including those of grants that reloads retired.
-// It gives up after revokeTimeout: revoking is best effort, and tokens it
-// can't revoke expire within the hour.
+// It gives up after revokeTimeout, plus revokeGrace for revocations to
+// notice: revoking is best effort, and tokens it can't revoke expire within
+// the hour. A grant still creating a token can't be collected until that
+// finishes, so cleanup doesn't wait for it beyond the grace period.
 func (d *daemon) cleanup() {
 	d.revoke(d.svc.Broker().RetireAll())
 	done := make(chan struct{})
@@ -178,7 +185,11 @@ func (d *daemon) cleanup() {
 	case <-done:
 	case <-time.After(d.revokeTimeout):
 		d.stopRevoking()
-		<-done
+		select {
+		case <-done:
+		case <-time.After(d.revokeGrace):
+			d.logger.Warn("stopped with revocations pending; their tokens expire within the hour")
+		}
 	}
 	d.stopRevoking()
 }

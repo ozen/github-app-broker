@@ -96,8 +96,8 @@ the annotations or in the broker's logs.
   while it runs. A token can still stay valid until it expires, at most an
   hour after it was created:
   - if revoking it keeps failing;
-  - if the broker stops before it succeeds, since it tries for only 10
-    seconds when stopping;
+  - if the broker stops before it succeeds, since it tries for only about
+    10 seconds when stopping;
   - if the broker crashes, since pending revocations are kept only in memory.
 
 What it doesn't do:
@@ -220,9 +220,9 @@ systemd unit.
   revoked in the background. An invalid new configuration is logged and
   ignored.
 - **SIGTERM** stops the broker after requests in flight. It revokes all its
-  tokens, including those a reload is still revoking, for up to 10 seconds,
-  and logs any it couldn't revoke; those expire within the hour. It does the
-  same if the server fails.
+  tokens, including those a reload is still revoking, giving up after about
+  10 seconds, and logs any it couldn't revoke; those expire within the hour.
+  It does the same if the server fails.
 
 While it runs, the broker holds a lock on `SOCKET.lock` next to the socket.
 It replaces a socket left behind by one that crashed, but refuses to start

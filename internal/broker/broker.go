@@ -205,80 +205,99 @@ func (r *Retired) Grants() int {
 	return len(r.caches)
 }
 
-// Revoke revokes the retired grants' tokens that may still be valid. It
-// tries each token at once, and retries a failed revocation, waiting longer
-// each time, until GitHub stops accepting the token, the token expires, or
-// ctx ends. A token holds one of the broker's revocation slots only while a
-// request for it is in flight, so tokens that keep failing don't hold up the
-// others. Revoke returns how many tokens it gave up on; they stay valid until
-// they expire, within the hour.
+// Revoke revokes the retired grants' tokens that may still be valid. Each
+// grant's tokens are collected and revoked independently, so a grant still
+// creating a token holds up only its own. Each token is tried at once, and a
+// failed revocation is retried, waiting longer each time, until GitHub stops
+// accepting the token, the token expires, or ctx ends. A token holds one of
+// the broker's revocation slots only while a request for it is in flight, so
+// tokens that keep failing don't hold up the others. Revoke returns how many
+// tokens it gave up on; they stay valid until they expire, within the hour.
 func (r *Retired) Revoke(ctx context.Context) int {
 	var wg sync.WaitGroup
-	var mu sync.Mutex
-	failed := 0
-	for _, tok := range r.collect() {
+	var failed atomic.Int64
+	for _, cache := range r.caches {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if !r.revoke(ctx, tok) {
-				mu.Lock()
-				failed++
-				mu.Unlock()
+			for _, tok := range r.collect(cache) {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if !r.revoke(ctx, tok) {
+						failed.Add(1)
+					}
+				}()
 			}
 		}()
 	}
 	wg.Wait()
-	return failed
+	return int(failed.Load())
 }
 
-// collect takes the retired caches' tokens that haven't expired. It waits
-// for any token still being created, which then is collected too.
-func (r *Retired) collect() []github.Token {
+// collect takes a retired cache's tokens that haven't expired. It waits for
+// a token still being created, which then is collected too.
+func (r *Retired) collect(cache *tokenCache) []github.Token {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	now := r.now()
 	var tokens []github.Token
-	for _, cache := range r.caches {
-		cache.mu.Lock()
-		now := r.now()
-		for _, tok := range append(slices.Clone(cache.superseded), cache.token) {
-			if tok.Value != "" && tok.ExpiresAt.After(now) {
-				tokens = append(tokens, tok)
-			}
+	for _, tok := range append(slices.Clone(cache.superseded), cache.token) {
+		if tok.Value != "" && tok.ExpiresAt.After(now) {
+			tokens = append(tokens, tok)
 		}
-		cache.token = github.Token{}
-		cache.superseded = nil
-		cache.mu.Unlock()
 	}
+	cache.token = github.Token{}
+	cache.superseded = nil
 	return tokens
 }
 
 func (r *Retired) revoke(ctx context.Context, tok github.Token) bool {
 	wait := revokeRetryBase
 	for {
-		if !r.now().Before(tok.ExpiresAt) {
+		done, err := r.attempt(ctx, tok)
+		if done {
 			return true
 		}
-		select {
-		case r.slots <- struct{}{}:
-		case <-ctx.Done():
-			r.logger.Warn("gave up revoking a token; it expires on its own", "expires_at", tok.ExpiresAt)
-			return false
+		if ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+			case <-time.After(wait):
+				r.logger.Warn("retrying the revocation of a token", "expires_at", tok.ExpiresAt, "error", err)
+				wait = min(2*wait, revokeRetryMax)
+				continue
+			}
 		}
-		attempt, cancel := context.WithTimeout(ctx, revokeAttemptTimeout)
-		err := r.gh.RevokeToken(attempt, tok.Value)
-		cancel()
-		<-r.slots
-		// GitHub answers 401 for a token it no longer accepts.
-		if err == nil || github.IsUnauthorized(err) {
-			return true
-		}
-		select {
-		case <-ctx.Done():
-			r.logger.Warn("gave up revoking a token; it expires on its own", "expires_at", tok.ExpiresAt, "error", err)
-			return false
-		case <-time.After(wait):
-		}
-		r.logger.Warn("retrying the revocation of a token", "expires_at", tok.ExpiresAt, "error", err)
-		wait = min(2*wait, revokeRetryMax)
+		r.logger.Warn("gave up revoking a token; it expires on its own", "expires_at", tok.ExpiresAt, "error", err)
+		return false
 	}
+}
+
+// attempt makes one revocation request, holding a revocation slot only for
+// that request. It reports whether the token needs no more attempts: it was
+// revoked, GitHub no longer accepts it, or it has expired.
+func (r *Retired) attempt(ctx context.Context, tok github.Token) (bool, error) {
+	if !r.now().Before(tok.ExpiresAt) {
+		return true, nil
+	}
+	select {
+	case r.slots <- struct{}{}:
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	defer func() { <-r.slots }()
+	// Waiting for the slot may have taken a while.
+	if !r.now().Before(tok.ExpiresAt) {
+		return true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	attemptCtx, cancel := context.WithTimeout(ctx, revokeAttemptTimeout)
+	defer cancel()
+	err := r.gh.RevokeToken(attemptCtx, tok.Value)
+	// GitHub answers 401 for a token it no longer accepts.
+	return err == nil || github.IsUnauthorized(err), err
 }
 
 func (b *Broker) grants() []*grant {
