@@ -1,4 +1,260 @@
 # github-app-broker
 
 Short-lived, per-caller GitHub App tokens for
-[iron-proxy](https://github.com/paradigmxyz/iron-proxy). Work in progress.
+[iron-proxy](https://github.com/paradigmxyz/iron-proxy).
+
+Coding agents, CI jobs and sandboxes need GitHub access, but any token you
+give them can be stolen and used elsewhere. With iron-proxy in front of them
+and this broker beside it, they hold no GitHub credential at all. The broker
+keeps a GitHub App's private key, works out which caller sent each request,
+and adds a one-hour installation token that covers only that caller's
+repositories and permissions. GitHub sees the App's bot as the author of
+commits, pull requests and comments.
+
+It plugs into iron-proxy's `grpc` transform, so iron-proxy runs unmodified.
+It is not part of iron-proxy or affiliated with its authors.
+
+```text
+ caller (VM, container)              host
+┌──────────────────────┐   TLS   ┌──────────────────────────────────────┐
+│ git, gh, curl        ├────────►│ iron-proxy                           │
+│ no GitHub credential │         │  allowlist: GitHub hosts             │
+└──────────────────────┘         │  grpc ──────── Unix socket ───┐      │
+                                 ├───────────────────────────────▼──────┤
+                                 │ github-app-broker                    │
+                                 │  callers and grants (config file)    │
+                                 │  App private key, token cache        │
+                                 └──────────────┬───────────────────────┘
+                                                │ creates tokens
+                                                ▼
+                                          api.github.com
+```
+
+## How a request is handled
+
+iron-proxy terminates TLS, then sends the broker each request's method, URL,
+headers and client address. It doesn't send the body, so large pushes stream
+through untouched. The broker:
+
+1. **Finds the caller.** A caller is recognized by the addresses it connects
+   from, by a placeholder token it sends in its `Authorization` header, or by
+   both. A request that matches no caller, or more than one, is rejected
+   with 403.
+2. **Finds the repository** from the URL: `github.com/OWNER/REPO[.git]/...`,
+   or `api.github.com/repos/OWNER/REPO/...` and the same on
+   `uploads.github.com`.
+3. **Picks a grant.** For a repository in one of the caller's grants, it
+   replaces the request's credentials with that grant's token: HTTP Basic for
+   git on `github.com`, `Bearer` for the API. For API requests that name no
+   repository, such as GraphQL, it uses the caller's only grant, or its
+   `default_owner`'s.
+4. **Removes credentials otherwise.** A repository outside the grants is
+   forwarded without credentials, so public repositories still work and
+   private ones return 404. Requests to other hosts are left alone.
+
+Tokens are created on first use, cached, and replaced 10 minutes before they
+expire. If GitHub fails to create a new one, the current token is used until
+its last minute. If the broker can't produce a token, the request is
+rejected with 502: it never falls back to forwarding the caller's own
+credentials.
+
+Each decision is added to iron-proxy's audit log as annotations: `caller`,
+`target`, `decision`, `owner` and `token_expires_at`. Tokens never appear in
+the annotations or in the broker's logs.
+
+## Security model
+
+- **No credential in the sandbox.** Callers hold at most a placeholder, which
+  is useless anywhere but through this proxy.
+- **The App key stays out of the proxy.** The broker is a separate process,
+  and should run as a separate user, so only it can read the key. If
+  iron-proxy were compromised, the attacker could ask the broker for tokens
+  within the configured grants, but couldn't take the key.
+- **Policy lives in configuration.** The code has no built-in rules. Callers,
+  their repositories and their permissions are in the configuration file,
+  and the App's installations on GitHub set the outer limit.
+- **Every token is limited.** Each grant lists its repositories and
+  permissions explicitly. There is no "all repositories" option.
+
+What it doesn't do:
+
+- It doesn't limit what a caller does with its own grants. A caller that is
+  allowed `contents: write` on a repository can push to it through the proxy.
+  Use branch rulesets on GitHub to protect important branches.
+- Identifying callers by address assumes that callers can't use each other's
+  addresses, and that they connect to iron-proxy directly, not through NAT or
+  another proxy. On a Linux bridge, Incus's `security.ipv4_filtering` or an
+  equivalent guarantees the first. Otherwise, give callers placeholder tokens.
+- It handles `github.com`, `api.github.com` and `uploads.github.com`. Other
+  GitHub hosts, such as `raw.githubusercontent.com` and `codeload.github.com`,
+  are left alone. Only github.com is supported for now, not GitHub
+  Enterprise Server.
+
+## Setup
+
+### 1. Create a GitHub App
+
+On GitHub, go to *Settings → Developer settings → GitHub Apps → New GitHub
+App*, or the same under an organization's settings.
+
+- **Webhook:** turn it off (uncheck *Active*).
+- **Repository permissions:** the most any caller may get. For coding agents,
+  typically:
+  - *Contents*, *Pull requests* and *Issues*: read and write
+  - *Actions*, *Checks* and *Commit statuses*: read
+  - Leave *Workflows* off, so callers can't change `.github/workflows`.
+- **Where can this GitHub App be installed:** *Only on this account*, or *Any
+  account* to install it on several of your organizations.
+
+Then generate a private key, note the App's client ID, and install the App
+on the repositories callers may use.
+
+### 2. Configure the broker
+
+```yaml
+# /etc/github-app-broker/config.yaml
+listen: /run/github-app-broker/broker.sock
+socket_mode: "0660"              # the socket's group should be iron-proxy's
+
+apps:
+  agents:
+    client_id: Iv23liXXXXXXXXXXXXXX
+    private_key_file: /etc/github-app-broker/agents.pem   # mode 0400
+
+callers:
+  dev1:                          # a VM, recognized by its address
+    sources: [10.20.30.11]
+    grants:
+      - app: agents
+        owner: my-user
+        repositories: [api, web]
+        permissions:
+          contents: write
+          pull_requests: write
+          issues: write
+          actions: read
+          checks: read
+          statuses: read
+
+  ci-runner:                     # a container, recognized by its placeholder
+    token_file: /etc/github-app-broker/ci-runner.token
+    default_owner: my-org        # for GraphQL, since it has two grants
+    grants:
+      - app: agents
+        owner: my-user
+        repositories: [api]
+        permissions: {contents: read}
+      - app: agents
+        owner: my-org
+        installation_id: 12345678   # optional; skips looking it up
+        repositories: [deploy]
+        permissions: {contents: read, pull_requests: write}
+```
+
+Reference:
+
+| Key | Meaning |
+|---|---|
+| `listen` | Absolute path of the Unix socket iron-proxy connects to |
+| `socket_mode` | The socket's mode, in octal. Default `0660` |
+| `github.api_url` | GitHub's API. Default `https://api.github.com` |
+| `apps.NAME.client_id` or `app_id` | The App. GitHub recommends the client ID |
+| `apps.NAME.private_key_file` | The App's private key, PKCS #1 as GitHub generates it, or PKCS #8 |
+| `callers.NAME.sources` | Addresses or CIDR ranges the caller connects from |
+| `callers.NAME.token_file` | A file holding the caller's placeholder: at least 24 characters, random |
+| `callers.NAME.default_owner` | The grant for requests that name no repository, when there are several |
+| `callers.NAME.grants[].app` | The App installed on `owner` |
+| `callers.NAME.grants[].owner` | The user or organization. One grant per owner |
+| `callers.NAME.grants[].installation_id` | Optional. Otherwise it's looked up from the first repository |
+| `callers.NAME.grants[].repositories` | Repository names, without the owner |
+| `callers.NAME.grants[].permissions` | Permission names and `read`, `write` or `admin`. They can only narrow the App's own permissions |
+
+A caller needs `sources`, `token_file`, or both. Relative file paths are
+relative to the configuration file. Unknown keys are errors, and so are
+callers without tokens whose sources overlap.
+
+Check a configuration without starting the broker:
+
+```sh
+github-app-broker -check -config /etc/github-app-broker/config.yaml
+```
+
+### 3. Run the broker
+
+```sh
+go install github.com/ozen/github-app-broker/cmd/github-app-broker@latest
+github-app-broker -config /etc/github-app-broker/config.yaml
+```
+
+The configuration path can also come from `GITHUB_APP_BROKER_CONFIG`.
+`-log-level debug` logs each decision. Run the broker as its own user, with
+iron-proxy's user in the socket's group. [`examples/`](examples/) has a
+systemd unit.
+
+- **SIGHUP** reloads the configuration. Grants that didn't change keep their
+  tokens. The tokens of grants that changed or were removed are revoked on
+  GitHub at once. An invalid new configuration is logged and ignored.
+- **SIGTERM** stops the broker after requests in flight, and revokes its
+  tokens.
+
+### 4. Configure iron-proxy
+
+Add the broker after the allowlist, for the GitHub hosts:
+
+```yaml
+transforms:
+  - name: allowlist
+    config:
+      domains: [github.com, api.github.com, uploads.github.com]
+  - name: grpc
+    config:
+      name: github-app-broker
+      target: unix:///run/github-app-broker/broker.sock
+      rules:
+        - host: github.com
+        - host: api.github.com
+        - host: uploads.github.com
+```
+
+iron-proxy must run in its default `mitm` TLS mode, since the broker reads
+and rewrites headers. A Unix socket is required, not just recommended:
+iron-proxy refuses TCP connections to loopback addresses by default, its
+`grpc` calls included.
+
+### 5. Configure the callers
+
+Callers must trust iron-proxy's CA, and reach GitHub through iron-proxy,
+either by DNS or `/etc/hosts` entries for the GitHub hosts, or as an HTTPS
+proxy.
+
+- **Recognized by address:** nothing else. `git` needs no credentials.
+  `gh` refuses to run without a token, so set `GH_TOKEN` to any value. The
+  broker replaces it.
+- **Recognized by placeholder:** set `GH_TOKEN` to the placeholder. git
+  sends credentials only after a 401, which a caller the broker can't
+  recognize never gets, so send the placeholder with every request:
+
+  ```sh
+  git config --global http.https://github.com/.extraHeader "Authorization: Bearer $PLACEHOLDER"
+  ```
+
+To have commits authored by the App's bot, set git's identity to
+`NAME[bot]` and `ID+NAME[bot]@users.noreply.github.com`, where `ID` comes
+from `gh api /users/NAME%5Bbot%5D --jq .id`.
+
+## Development
+
+```sh
+go test -race ./...
+```
+
+The end-to-end test runs the broker behind a real iron-proxy against the
+real GitHub, with fake tokens, and checks how GitHub answers:
+
+```sh
+IRON_PROXY_BIN=/path/to/iron-proxy go test -tags e2e ./e2e
+```
+
+## License
+
+[Apache License 2.0](LICENSE)
