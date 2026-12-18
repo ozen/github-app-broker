@@ -260,7 +260,13 @@ func TestCleanupDoesntWaitForATokenBeingCreated(t *testing.T) {
 		req := broker.Request{Method: "GET", Host: "api.github.com", URL: "/graphql", SNI: "api.github.com", RemoteAddr: "10.20.30.13:1"}
 		creating <- td.svc.Broker().Decide(context.Background(), req)
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case d := <-creating:
+		t.Fatalf("dev3's request was decided without creating a token: %+v", d)
+	case <-time.After(5 * time.Second):
+		t.Fatal("dev3's token creation didn't start")
+	}
 
 	td.revokeTimeout = 200 * time.Millisecond
 	td.revokeGrace = 200 * time.Millisecond

@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -706,10 +707,25 @@ func TestRevokeSkipsTokensThatExpireWhileWaiting(t *testing.T) {
 	waitFor(t, func() bool { return f.attemptCount() == maxParallelRevocations }, func() { close(release) },
 		"the slow revocations didn't start")
 
+	// "soon" reads the clock when it is collected, and again just before it
+	// waits for a slot. Only after that second read does it expire.
+	var reads atomic.Int32
+	waiting := make(chan struct{})
+	soon.now = func() time.Time {
+		if reads.Add(1) == 2 {
+			close(waiting)
+		}
+		return clk.Now()
+	}
 	second := make(chan int)
 	go func() { second <- soon.Revoke(context.Background()) }()
-	time.Sleep(100 * time.Millisecond) // "soon" now waits for a slot
-	clk.Advance(31 * time.Minute)      // and expires
+	select {
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal(`"soon" didn't get to wait for a slot`)
+	}
+	clk.Advance(31 * time.Minute)
 	close(release)
 	if <-first != 0 || <-second != 0 {
 		t.Errorf("some revocations failed")
