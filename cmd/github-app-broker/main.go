@@ -146,12 +146,12 @@ func (d *daemon) reload() {
 	next, retired := d.svc.Broker().Next(cfg)
 	d.svc.SetBroker(next)
 	d.cfg = cfg
-	d.logger.Info("reloaded the configuration", "callers", len(cfg.Callers), "tokens_to_revoke", retired.Len())
+	d.logger.Info("reloaded the configuration", "callers", len(cfg.Callers), "grants_retired", retired.Grants())
 	d.revoke(retired)
 }
 
 func (d *daemon) revoke(retired *broker.Retired) {
-	if retired.Len() == 0 {
+	if retired.Grants() == 0 {
 		return
 	}
 	d.revoking.Add(1)

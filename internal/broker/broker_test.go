@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ozen/github-app-broker/internal/config"
+	"github.com/ozen/github-app-broker/internal/github"
 )
 
 const (
@@ -113,6 +114,14 @@ type fakeGitHub struct {
 	// and may block.
 	onRevoke func(token string) int
 	attempts []string
+	// beforeMint, if set, runs before a token is created, and may block.
+	beforeMint func(mintRequest)
+}
+
+func (f *fakeGitHub) setBeforeMint(hook func(mintRequest)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.beforeMint = hook
 }
 
 func newFakeGitHub(t *testing.T, clk *clock) *fakeGitHub {
@@ -135,6 +144,12 @@ func newFakeGitHub(t *testing.T, clk *clock) *fakeGitHub {
 		req := mintRequest{InstallationID: r.PathValue("id")}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Error(err)
+		}
+		f.mu.Lock()
+		hook := f.beforeMint
+		f.mu.Unlock()
+		if hook != nil {
+			hook(req)
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -485,7 +500,7 @@ func TestRetiringRevokesReplacedTokens(t *testing.T) {
 }
 
 // twoTokens gives dev1 and dev2 a token each, ghs_1 and then ghs_2, a minute
-// apart. ghs_2 expires last, so it is revoked first.
+// apart. RetireAll collects ghs_1 first.
 func twoTokens(t *testing.T, b *Broker, clk *clock) {
 	t.Helper()
 	for _, req := range []Request{
@@ -501,9 +516,165 @@ func twoTokens(t *testing.T, b *Broker, clk *clock) {
 
 func shortRetries(t *testing.T) {
 	t.Helper()
+	retryAfter(t, 5*time.Millisecond)
+}
+
+func retryAfter(t *testing.T, d time.Duration) {
+	t.Helper()
 	old := revokeRetryBase
-	revokeRetryBase = 5 * time.Millisecond
+	revokeRetryBase = d
 	t.Cleanup(func() { revokeRetryBase = old })
+}
+
+// waitFor polls cond for up to 5 seconds. If it stays false, it calls
+// unblock, so that blocked handlers can finish, and fails.
+func waitFor(t *testing.T, cond func() bool, unblock func(), msg string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			unblock()
+			t.Fatal(msg)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// retiredTokens builds a Retired for tokens that no grant holds, revoked
+// through b's GitHub client and revocation slots.
+func retiredTokens(b *Broker, clk *clock, slots chan struct{}, values ...string) *Retired {
+	r := &Retired{gh: b.gh, logger: b.opts.Logger, now: clk.Now, slots: slots}
+	for _, v := range values {
+		cache := &tokenCache{token: github.Token{Value: v, ExpiresAt: clk.Now().Add(time.Hour)}}
+		cache.retired.Store(true)
+		r.caches = append(r.caches, cache)
+	}
+	return r
+}
+
+// TestFailingRevocationsDontStarveOthers fills every revocation slot with
+// tokens GitHub keeps failing to revoke, then revokes another token.
+func TestFailingRevocationsDontStarveOthers(t *testing.T) {
+	retryAfter(t, 10*time.Second) // the failing tokens wait long between attempts
+	b, f, clk := newBroker(t)
+	f.setOnRevoke(func(token string) int {
+		if strings.HasPrefix(token, "bad") {
+			return http.StatusBadGateway
+		}
+		return http.StatusNoContent
+	})
+	var bad []string
+	for i := range maxParallelRevocations {
+		bad = append(bad, fmt.Sprintf("bad%d", i))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	failing := make(chan int)
+	go func() { failing <- retiredTokens(b, clk, b.revokeSlots, bad...).Revoke(ctx) }()
+	waitFor(t, func() bool { return f.attemptCount() >= maxParallelRevocations }, cancel, "the failing tokens weren't tried")
+
+	quick, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	if n := retiredTokens(b, clk, b.revokeSlots, "good").Revoke(quick); n != 0 {
+		t.Errorf("the other token wasn't revoked while the failing ones waited to retry")
+	}
+	cancel()
+	if n := <-failing; n != maxParallelRevocations {
+		t.Errorf("gave up on %d failing tokens, want %d", n, maxParallelRevocations)
+	}
+}
+
+// TestRevocationSlotsAreSharedAcrossReloads checks that the cap on
+// revocations in flight holds across overlapping reloads.
+func TestRevocationSlotsAreSharedAcrossReloads(t *testing.T) {
+	b, f, clk := newBroker(t)
+	next, _ := b.Next(loadConfig(t, f, testConfig))
+	release := make(chan struct{})
+	f.setOnRevoke(func(token string) int {
+		if strings.HasPrefix(token, "slow") {
+			<-release
+		}
+		return http.StatusNoContent
+	})
+	var slow []string
+	for i := range maxParallelRevocations {
+		slow = append(slow, fmt.Sprintf("slow%d", i))
+	}
+	first := make(chan int)
+	go func() { first <- retiredTokens(b, clk, b.revokeSlots, slow...).Revoke(context.Background()) }()
+	waitFor(t, func() bool { return f.attemptCount() == maxParallelRevocations }, func() { close(release) },
+		"the first reload's revocations didn't start")
+
+	second := make(chan int)
+	go func() { second <- retiredTokens(next, clk, next.revokeSlots, "later").Revoke(context.Background()) }()
+	time.Sleep(200 * time.Millisecond)
+	if n := f.attemptCount(); n != maxParallelRevocations {
+		close(release)
+		t.Fatalf("%d revocations in flight, want the second reload's to wait for a slot", n)
+	}
+	close(release)
+	if <-first != 0 || <-second != 0 {
+		t.Errorf("some revocations failed")
+	}
+}
+
+// TestRetiringDoesntWaitForTokenCreation removes two grants while a token
+// for one of them is being created.
+func TestRetiringDoesntWaitForTokenCreation(t *testing.T) {
+	b, f, _ := newBroker(t)
+	dev1 := get("api.github.com", "/graphql", dev1Addr)
+	dev2 := get("api.github.com", "/graphql", otherAddr, "Bearer "+dev2Token)
+	b.Decide(context.Background(), dev2) // ghs_1, dev2 in ozen-org
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.setBeforeMint(func(req mintRequest) {
+		if slices.Contains(req.Repositories, "devtools") { // dev1's grant
+			close(entered)
+			<-release
+		}
+	})
+	creating := make(chan Decision)
+	go func() { creating <- b.Decide(context.Background(), dev1) }() // ghs_2, once released
+	<-entered
+
+	onlyDev3 := `
+listen: /run/github-app-broker/broker.sock
+github:
+  api_url: %s
+apps:
+  agents: {client_id: Iv23liExample, private_key_file: app.pem}
+callers:
+  dev3:
+    sources: [10.20.30.13]
+    grants:
+      - {app: agents, owner: ozen, repositories: [infra], permissions: {contents: read}}
+`
+	cfg := loadConfig(t, f, onlyDev3)
+	var retired *Retired
+	nexted := make(chan struct{})
+	go func() {
+		_, retired = b.Next(cfg)
+		close(nexted)
+	}()
+	select {
+	case <-nexted:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("Next waited for a token being created")
+	}
+	if d := b.Decide(context.Background(), dev2); d.Action != Reject {
+		t.Errorf("dev2's decision after its grant was removed = %+v, want a rejection", d)
+	}
+
+	close(release)
+	if d := <-creating; d.Action != Reject || d.Annotations["reason"] != "token_unavailable" {
+		t.Errorf("decision for the token created during retirement = %+v, want a rejection", d)
+	}
+	if n := retired.Revoke(context.Background()); n != 0 {
+		t.Errorf("Revoke gave up on %d tokens", n)
+	}
+	if got := f.revokedTokens(); !slices.Equal(got, []string{"ghs_1", "ghs_2"}) {
+		t.Errorf("revoked = %v, want the token created during retirement too", got)
+	}
 }
 
 func TestRevokeRunsInParallel(t *testing.T) {
@@ -511,7 +682,7 @@ func TestRevokeRunsInParallel(t *testing.T) {
 	twoTokens(t, b, clk)
 	release := make(chan struct{})
 	f.setOnRevoke(func(token string) int {
-		if token == "ghs_2" {
+		if token == "ghs_1" {
 			<-release
 		}
 		return http.StatusNoContent
@@ -519,16 +690,10 @@ func TestRevokeRunsInParallel(t *testing.T) {
 	done := make(chan int)
 	go func() { done <- b.RetireAll().Revoke(context.Background()) }()
 
-	// ghs_1 is revoked while GitHub is still busy with ghs_2, which went
-	// first.
-	deadline := time.Now().Add(5 * time.Second)
-	for !slices.Contains(f.revokedTokens(), "ghs_1") {
-		if time.Now().After(deadline) {
-			close(release)
-			t.Fatal("ghs_1 wasn't revoked while ghs_2's revocation hung")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	// ghs_2 is revoked while GitHub is still busy with ghs_1, which was
+	// collected first.
+	waitFor(t, func() bool { return slices.Contains(f.revokedTokens(), "ghs_2") }, func() { close(release) },
+		"ghs_2 wasn't revoked while ghs_1's revocation hung")
 	close(release)
 	if n := <-done; n != 0 {
 		t.Errorf("Revoke gave up on %d tokens", n)

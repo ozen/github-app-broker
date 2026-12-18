@@ -89,11 +89,16 @@ the annotations or in the broker's logs.
   looks up the App's installation on each grant's owner and checks that it
   belongs to that owner, so a grant can't reach another account's
   repositories, even after a repository moves.
-- **Tokens don't outlive their grants, as far as GitHub allows.** Removing or
-  changing a grant stops it from getting tokens at once, and revokes every
-  token it created that may still be valid. Revoking is retried until GitHub
-  confirms it or the token expires, so a token outlives its grant only while
-  GitHub's API is failing, and at most by the hour a token lasts.
+- **Removing a grant cuts it off at once; revoking its tokens is best
+  effort.** Removing or changing a grant stops it from handing out tokens
+  immediately, without waiting for anything in flight. The broker then
+  revokes every token the grant created that may still be valid, retrying
+  while it runs. A token can still stay valid until it expires, at most an
+  hour after it was created:
+  - if revoking it keeps failing;
+  - if the broker stops before it succeeds, since it tries for only 10
+    seconds when stopping;
+  - if the broker crashes, since pending revocations are kept only in memory.
 
 What it doesn't do:
 
