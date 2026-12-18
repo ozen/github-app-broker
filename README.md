@@ -42,21 +42,30 @@ through untouched. The broker:
    with 403.
 2. **Finds the repository** from the URL: `github.com/OWNER/REPO[.git]/...`,
    or `api.github.com/repos/OWNER/REPO/...` and the same on
-   `uploads.github.com`.
+   `uploads.github.com`. It decodes the path as a server would, so encoded
+   or differently cased forms name the same repository, and a path that could
+   be read more than one way, such as `//repos/...`, names none.
 3. **Picks a grant.** For a repository in one of the caller's grants, it
-   replaces the request's credentials with that grant's token: HTTP Basic for
-   git on `github.com`, `Bearer` for the API. For API requests that name no
-   repository, such as GraphQL, it uses the caller's only grant, or its
-   `default_owner`'s.
+   replaces the request's `Authorization` and `Cookie` headers with that
+   grant's token: HTTP Basic for git on `github.com`, `Bearer` for the API.
+   For API requests that name no repository, such as GraphQL, it uses the
+   caller's only grant, or its `default_owner`'s.
 4. **Removes credentials otherwise.** A repository outside the grants is
-   forwarded without credentials, so public repositories still work and
-   private ones return 404. Requests to other hosts are left alone.
+   forwarded without `Authorization` and `Cookie` headers, so public
+   repositories still work and private ones return 404.
+
+A token goes only into a request that reached iron-proxy over TLS for the
+same host. iron-proxy forwards a plain-HTTP request unencrypted, so such a
+request is forwarded without credentials, and GitHub redirects it to HTTPS.
+Requests to other hosts, and the CONNECT requests that open iron-proxy's
+tunnels, are left alone.
 
 Tokens are created on first use, cached, and replaced 10 minutes before they
 expire. If GitHub fails to create a new one, the current token is used until
 its last minute. If the broker can't produce a token, the request is
 rejected with 502: it never falls back to forwarding the caller's own
-credentials.
+credentials. The response tells the caller GitHub's status code but nothing
+GitHub said; the broker's log has the details.
 
 Each decision is added to iron-proxy's audit log as annotations: `caller`,
 `target`, `decision`, `owner` and `token_expires_at`. Tokens never appear in
@@ -74,7 +83,12 @@ the annotations or in the broker's logs.
   their repositories and their permissions are in the configuration file,
   and the App's installations on GitHub set the outer limit.
 - **Every token is limited.** Each grant lists its repositories and
-  permissions explicitly. There is no "all repositories" option.
+  permissions explicitly. There is no "all repositories" option. The broker
+  looks up the App's installation on each grant's owner and checks that it
+  belongs to that owner, so a grant can't reach another account's
+  repositories, even after a repository moves.
+- **Tokens don't outlive their grants.** Removing or changing a grant revokes
+  every token it created that may still be valid.
 
 What it doesn't do:
 
@@ -146,7 +160,6 @@ callers:
         permissions: {contents: read}
       - app: agents
         owner: my-org
-        installation_id: 12345678   # optional; skips looking it up
         repositories: [deploy]
         permissions: {contents: read, pull_requests: write}
 ```
@@ -165,13 +178,13 @@ Reference:
 | `callers.NAME.default_owner` | The grant for requests that name no repository, when there are several |
 | `callers.NAME.grants[].app` | The App installed on `owner` |
 | `callers.NAME.grants[].owner` | The user or organization. One grant per owner |
-| `callers.NAME.grants[].installation_id` | Optional. Otherwise it's looked up from the first repository |
-| `callers.NAME.grants[].repositories` | Repository names, without the owner |
+| `callers.NAME.grants[].repositories` | Repository names, without the owner. The App's installation is looked up from the first one |
 | `callers.NAME.grants[].permissions` | Permission names and `read`, `write` or `admin`. They can only narrow the App's own permissions |
 
 A caller needs `sources`, `token_file`, or both. Relative file paths are
-relative to the configuration file. Unknown keys are errors, and so are
-callers without tokens whose sources overlap.
+relative to the configuration file. The file must be a single YAML
+document. Unknown keys are errors, and so are callers without tokens whose
+sources overlap.
 
 Check a configuration without starting the broker:
 
@@ -193,9 +206,14 @@ systemd unit.
 
 - **SIGHUP** reloads the configuration. Grants that didn't change keep their
   tokens. The tokens of grants that changed or were removed are revoked on
-  GitHub at once. An invalid new configuration is logged and ignored.
-- **SIGTERM** stops the broker after requests in flight, and revokes its
-  tokens.
+  GitHub at once, including replaced tokens that are still valid. An invalid
+  new configuration is logged and ignored.
+- **SIGTERM** stops the broker after requests in flight. It revokes all its
+  tokens, and waits for revocations a reload started, before it exits. It
+  does the same if the server fails.
+
+The broker replaces a socket left behind by one that crashed, but refuses to
+start while another process is listening on it.
 
 ### 4. Configure iron-proxy
 
@@ -217,7 +235,9 @@ transforms:
 ```
 
 iron-proxy must run in its default `mitm` TLS mode, since the broker reads
-and rewrites headers. A Unix socket is required, not just recommended:
+and rewrites headers. iron-proxy always runs a plain-HTTP listener too; the
+broker adds no token to requests that arrive on it, since iron-proxy would
+forward them unencrypted. A Unix socket is required, not just recommended:
 iron-proxy refuses TCP connections to loopback addresses by default, its
 `grpc` calls included.
 

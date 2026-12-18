@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -120,7 +121,10 @@ func TestInstallationID(t *testing.T) {
 		verifyJWT(t, app, r.Header.Get("Authorization"))
 		switch r.URL.Path {
 		case "/repos/ozen/sidepulse/installation":
-			_, _ = io.WriteString(w, `{"id":42,"account":{"login":"ozen"}}`)
+			_, _ = io.WriteString(w, `{"id":42,"account":{"login":"Ozen"}}`)
+		case "/repos/ozen/moved/installation":
+			// GitHub follows a transferred repository to its new owner.
+			_, _ = io.WriteString(w, `{"id":43,"account":{"login":"beta"}}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, `{"message":"Not Found"}`)
@@ -133,6 +137,23 @@ func TestInstallationID(t *testing.T) {
 	_, err = c.InstallationID(context.Background(), app, "ozen", "missing")
 	if !IsNotFound(err) || !strings.Contains(err.Error(), "404 Not Found") {
 		t.Fatalf("err = %v, want a 404 with GitHub's message", err)
+	}
+	_, err = c.InstallationID(context.Background(), app, "ozen", "moved")
+	if err == nil || !strings.Contains(err.Error(), `belongs to "beta", not ozen`) {
+		t.Fatalf("err = %v, want a refusal of another owner's installation", err)
+	}
+}
+
+func TestAPIErrorMessageIsTruncated(t *testing.T) {
+	long := strings.Repeat("é", 500)
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = io.WriteString(w, `{"message":"`+long+`"}`)
+	})
+	err := c.RevokeToken(context.Background(), "ghs_abc")
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != 422 || apiErr.Message != strings.Repeat("é", maxMessageRunes)+"…" {
+		t.Fatalf("err = %v, want a 422 with the message cut to %d characters", err, maxMessageRunes)
 	}
 }
 

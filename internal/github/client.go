@@ -20,8 +20,20 @@ import (
 	"time"
 )
 
-// maxResponseBytes caps how much of a GitHub response the client reads.
-const maxResponseBytes = 1 << 20
+const (
+	// maxResponseBytes caps how much of a GitHub response the client reads.
+	maxResponseBytes = 1 << 20
+	// maxMessageRunes caps the error message kept from a GitHub response.
+	maxMessageRunes = 200
+)
+
+func truncate(s string, n int) string {
+	runes := []rune(s)
+	if len(runes) <= n {
+		return s
+	}
+	return string(runes[:n]) + "…"
+}
 
 // App is a GitHub App's identity: the JWT issuer and its private key.
 type App struct {
@@ -78,14 +90,19 @@ func NewClient(baseURL string, httpClient *http.Client, now func() time.Time) *C
 	return &Client{baseURL: strings.TrimSuffix(baseURL, "/"), http: httpClient, now: now}
 }
 
-// InstallationID looks up the App's installation that covers owner/repo.
+// InstallationID looks up the App's installation that covers owner/repo. It
+// fails unless the installation belongs to owner: GitHub follows a moved
+// repository to its new owner, whose installation would otherwise be used.
 func (c *Client) InstallationID(ctx context.Context, app App, owner, repo string) (int64, error) {
 	jwt, err := c.appJWT(app)
 	if err != nil {
 		return 0, err
 	}
 	var out struct {
-		ID int64 `json:"id"`
+		ID      int64 `json:"id"`
+		Account struct {
+			Login string `json:"login"`
+		} `json:"account"`
 	}
 	path := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/installation"
 	if err := c.do(ctx, http.MethodGet, path, jwt, nil, &out); err != nil {
@@ -93,6 +110,9 @@ func (c *Client) InstallationID(ctx context.Context, app App, owner, repo string
 	}
 	if out.ID <= 0 {
 		return 0, fmt.Errorf("GitHub API GET %s: no installation ID in the response", path)
+	}
+	if !strings.EqualFold(out.Account.Login, owner) {
+		return 0, fmt.Errorf("GitHub API GET %s: the installation belongs to %q, not %s", path, out.Account.Login, owner)
 	}
 	return out.ID, nil
 }
@@ -182,7 +202,7 @@ func (c *Client) do(ctx context.Context, method, path, bearer string, body, out 
 		// The message only explains the status, so a body that isn't JSON
 		// still leaves a useful error.
 		_ = json.NewDecoder(limited).Decode(&msg)
-		return &APIError{Method: method, Path: path, Status: resp.StatusCode, Message: msg.Message}
+		return &APIError{Method: method, Path: path, Status: resp.StatusCode, Message: truncate(msg.Message, maxMessageRunes)}
 	}
 	if out == nil {
 		return nil

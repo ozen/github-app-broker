@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"sync/atomic"
 
@@ -9,6 +10,10 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// credentialHeaders are removed from every request the broker strips or adds
+// a token to, so that GitHub sees no credential but the broker's.
+var credentialHeaders = []string{"Authorization", "Cookie"}
 
 // Service is iron-proxy's TransformService, backed by the current Broker.
 type Service struct {
@@ -41,10 +46,12 @@ func (s *Service) TransformRequest(ctx context.Context, in *transformv1.Transfor
 		return nil, status.Error(codes.InvalidArgument, "no request")
 	}
 	d := s.Broker().Decide(ctx, Request{
+		Method:        r.GetMethod(),
 		Host:          r.GetHost(),
 		URL:           r.GetUrl(),
+		SNI:           in.GetContext().GetSni(),
 		RemoteAddr:    r.GetRemoteAddr(),
-		Authorization: authorizationValues(r.GetHeaders()),
+		Authorization: headerValues(r.GetHeaders(), "Authorization"),
 	})
 	resp := &transformv1.TransformRequestResponse{
 		Action:      transformv1.TransformAction_TRANSFORM_ACTION_CONTINUE,
@@ -56,12 +63,12 @@ func (s *Service) TransformRequest(ctx context.Context, in *transformv1.Transfor
 	case Reject:
 		return rejectResponse(resp, d.Status, d.Message), nil
 	case Strip:
-		if len(authorizationValues(r.GetHeaders())) == 0 {
+		if !hasCredentials(r.GetHeaders()) {
 			return resp, nil
 		}
 	}
 
-	headers := withoutAuthorization(r.GetHeaders())
+	headers := withoutCredentials(r.GetHeaders())
 	if d.Action == Inject {
 		headers["Authorization"] = &transformv1.HeaderValues{Values: []string{d.Authorization}}
 	}
@@ -69,8 +76,8 @@ func (s *Service) TransformRequest(ctx context.Context, in *transformv1.Transfor
 		// iron-proxy keeps the original headers when the modified request has
 		// none, which would forward the caller's credentials. Refuse instead.
 		resp.Annotations["decision"] = "reject"
-		resp.Annotations["reason"] = "only_authorization"
-		return rejectResponse(resp, 400, "github-app-broker: the request has no headers besides Authorization"), nil
+		resp.Annotations["reason"] = "only_credentials"
+		return rejectResponse(resp, http.StatusBadRequest, "github-app-broker: the request has no headers besides credentials"), nil
 	}
 	resp.ModifiedRequest = &transformv1.HttpRequest{Headers: headers}
 	return resp, nil
@@ -93,20 +100,38 @@ func rejectResponse(resp *transformv1.TransformRequestResponse, status int, msg 
 	return resp
 }
 
-func authorizationValues(headers map[string]*transformv1.HeaderValues) []string {
+func headerValues(headers map[string]*transformv1.HeaderValues, name string) []string {
 	var values []string
-	for name, v := range headers {
-		if strings.EqualFold(name, "Authorization") {
+	for k, v := range headers {
+		if strings.EqualFold(k, name) {
 			values = append(values, v.GetValues()...)
 		}
 	}
 	return values
 }
 
-func withoutAuthorization(headers map[string]*transformv1.HeaderValues) map[string]*transformv1.HeaderValues {
+func isCredentialHeader(name string) bool {
+	for _, c := range credentialHeaders {
+		if strings.EqualFold(name, c) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCredentials(headers map[string]*transformv1.HeaderValues) bool {
+	for name := range headers {
+		if isCredentialHeader(name) {
+			return true
+		}
+	}
+	return false
+}
+
+func withoutCredentials(headers map[string]*transformv1.HeaderValues) map[string]*transformv1.HeaderValues {
 	out := make(map[string]*transformv1.HeaderValues, len(headers)+1)
 	for name, v := range headers {
-		if !strings.EqualFold(name, "Authorization") {
+		if !isCredentialHeader(name) {
 			out[name] = v
 		}
 	}

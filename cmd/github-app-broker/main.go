@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -52,7 +53,7 @@ func run() int {
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 
-	cfg, err := config.Load(*configPath)
+	d, err := newDaemon(*configPath, broker.Options{Logger: logger})
 	if err != nil {
 		logger.Error("could not load the configuration", "error", err)
 		return 1
@@ -62,17 +63,16 @@ func run() int {
 		return 0
 	}
 
-	listener, err := listenUnix(cfg.Listen, cfg.Mode)
+	listener, err := listenUnix(d.cfg.Listen, d.cfg.Mode)
 	if err != nil {
-		logger.Error("could not listen", "socket", cfg.Listen, "error", err)
+		logger.Error("could not listen", "socket", d.cfg.Listen, "error", err)
 		return 1
 	}
-	svc := broker.NewService(broker.New(cfg, broker.Options{Logger: logger}))
 	server := grpc.NewServer()
-	transformv1.RegisterTransformServiceServer(server, svc)
+	transformv1.RegisterTransformServiceServer(server, d.svc)
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
-	logger.Info("listening", "socket", cfg.Listen, "callers", len(cfg.Callers))
+	logger.Info("listening", "socket", d.cfg.Listen, "callers", len(d.cfg.Callers))
 
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
@@ -80,42 +80,81 @@ func run() int {
 		select {
 		case err := <-served:
 			logger.Error("the server stopped", "error", err)
+			d.cleanup()
 			return 1
 		case sig := <-signals:
 			if sig == syscall.SIGHUP {
-				cfg = reload(logger, svc, *configPath, cfg)
+				d.reload()
 				continue
 			}
 			logger.Info("stopping", "signal", sig.String())
 			stop(server)
-			ctx, cancel := context.WithTimeout(context.Background(), revokeTimeout)
-			svc.Broker().RevokeAll(ctx)
-			cancel()
+			d.cleanup()
 			return 0
 		}
 	}
 }
 
-// reload loads the configuration again and returns it, or keeps the current
-// one if the new one isn't valid.
-func reload(logger *slog.Logger, svc *broker.Service, path string, current *config.Config) *config.Config {
+// daemon holds the running configuration and the revocations in flight.
+type daemon struct {
+	path   string
+	opts   broker.Options
+	logger *slog.Logger
+	cfg    *config.Config
+	svc    *broker.Service
+	// retiring counts the revocations that reloads started.
+	retiring sync.WaitGroup
+}
+
+func newDaemon(path string, opts broker.Options) (*daemon, error) {
 	cfg, err := config.Load(path)
 	if err != nil {
-		logger.Error("kept the current configuration: the new one isn't valid", "error", err)
-		return current
+		return nil, err
 	}
-	if cfg.Listen != current.Listen || cfg.Mode != current.Mode {
-		logger.Warn("listen and socket_mode change only on restart")
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.DiscardHandler)
 	}
-	next, retire := svc.Broker().Next(cfg)
-	svc.SetBroker(next)
-	logger.Info("reloaded the configuration", "callers", len(cfg.Callers))
+	return &daemon{
+		path:   path,
+		opts:   opts,
+		logger: opts.Logger,
+		cfg:    cfg,
+		svc:    broker.NewService(broker.New(cfg, opts)),
+	}, nil
+}
+
+// reload loads the configuration again, or keeps the current one if the new
+// one isn't valid. It revokes the tokens of grants that changed or left in
+// the background; cleanup waits for that.
+func (d *daemon) reload() {
+	cfg, err := config.Load(d.path)
+	if err != nil {
+		d.logger.Error("kept the current configuration: the new one isn't valid", "error", err)
+		return
+	}
+	if cfg.Listen != d.cfg.Listen || cfg.Mode != d.cfg.Mode {
+		d.logger.Warn("listen and socket_mode change only on restart")
+	}
+	next, retire := d.svc.Broker().Next(cfg)
+	d.svc.SetBroker(next)
+	d.cfg = cfg
+	d.logger.Info("reloaded the configuration", "callers", len(cfg.Callers))
+	d.retiring.Add(1)
 	go func() {
+		defer d.retiring.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), revokeTimeout)
 		defer cancel()
 		retire(ctx)
 	}()
-	return cfg
+}
+
+// cleanup revokes every token that may still be valid: the current grants',
+// and those of grants that reloads retired.
+func (d *daemon) cleanup() {
+	ctx, cancel := context.WithTimeout(context.Background(), revokeTimeout)
+	defer cancel()
+	d.svc.Broker().RevokeAll(ctx)
+	d.retiring.Wait()
 }
 
 // stop lets requests in flight finish, up to stopTimeout.
@@ -132,12 +171,21 @@ func stop(server *grpc.Server) {
 	}
 }
 
-// listenUnix listens on a Unix socket at path, replacing a stale socket but
-// nothing else, and sets its mode.
+// listenUnix listens on a Unix socket at path and sets its mode. It replaces
+// a socket that nothing listens on, as a crashed broker leaves behind, but
+// refuses to take over a live one or replace any other file.
 func listenUnix(path string, mode os.FileMode) (net.Listener, error) {
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode().Type() != os.ModeSocket {
 			return nil, fmt.Errorf("%s exists and is not a socket", path)
+		}
+		conn, err := net.DialTimeout("unix", path, time.Second)
+		if err == nil {
+			conn.Close()
+			return nil, fmt.Errorf("another process is listening on %s", path)
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, fmt.Errorf("checking the existing socket %s: %w", path, err)
 		}
 		if err := os.Remove(path); err != nil {
 			return nil, err

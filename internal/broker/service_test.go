@@ -2,9 +2,11 @@ package broker
 
 import (
 	"context"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	transformv1 "github.com/ironsh/iron-proxy/gen/transform/v1"
@@ -49,13 +51,25 @@ func headers(kv ...string) map[string]*transformv1.HeaderValues {
 	return h
 }
 
+func headerNames(h map[string]*transformv1.HeaderValues) []string {
+	return slices.Sorted(maps.Keys(h))
+}
+
 func TestServiceTransformRequest(t *testing.T) {
-	b, _, _ := newBroker(t)
+	b, f, _ := newBroker(t)
 	client := serve(t, b)
 	ctx := context.Background()
-	call := func(req *transformv1.HttpRequest) *transformv1.TransformRequestResponse {
+	// call sends a request as iron-proxy does for one it intercepted over
+	// TLS, unless sni is empty.
+	call := func(sni string, req *transformv1.HttpRequest) *transformv1.TransformRequestResponse {
 		t.Helper()
-		resp, err := client.TransformRequest(ctx, &transformv1.TransformRequestRequest{Request: req})
+		if req.Method == "" {
+			req.Method = "GET"
+		}
+		resp, err := client.TransformRequest(ctx, &transformv1.TransformRequestRequest{
+			Context: &transformv1.TransformContext{Sni: sni},
+			Request: req,
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -65,12 +79,13 @@ func TestServiceTransformRequest(t *testing.T) {
 	const reject = transformv1.TransformAction_TRANSFORM_ACTION_REJECT
 
 	t.Run("inject replaces the caller's credentials", func(t *testing.T) {
-		resp := call(&transformv1.HttpRequest{
-			Method: "GET", Url: "/repos/ozen/sidepulse", Host: "api.github.com", RemoteAddr: dev1Addr,
-			Headers: headers("authorization", "Bearer something-else", "User-Agent", "gh/2.80"),
+		resp := call("api.github.com", &transformv1.HttpRequest{
+			Url: "/repos/ozen/sidepulse", Host: "api.github.com", RemoteAddr: dev1Addr,
+			Headers: headers("authorization", "Bearer something-else", "Cookie", "user_session=abc", "User-Agent", "gh/2.80"),
 		})
 		got := resp.GetModifiedRequest().GetHeaders()
-		if resp.GetAction() != cont || len(got) != 2 || got["Authorization"].GetValues()[0] != "Bearer ghs_1" || got["User-Agent"].GetValues()[0] != "gh/2.80" {
+		if resp.GetAction() != cont || !slices.Equal(headerNames(got), []string{"Authorization", "User-Agent"}) ||
+			got["Authorization"].GetValues()[0] != "Bearer ghs_1" || got["User-Agent"].GetValues()[0] != "gh/2.80" {
 			t.Fatalf("response = %v", resp)
 		}
 		if resp.GetAnnotations()["decision"] != "inject" {
@@ -79,18 +94,28 @@ func TestServiceTransformRequest(t *testing.T) {
 	})
 
 	t.Run("strip removes the caller's credentials", func(t *testing.T) {
-		resp := call(&transformv1.HttpRequest{
+		resp := call("github.com", &transformv1.HttpRequest{
 			Url: "/torvalds/linux.git/info/refs", Host: "github.com", RemoteAddr: dev1Addr,
-			Headers: headers("Authorization", "Basic eDp5", "User-Agent", "git/2.50"),
+			Headers: headers("Authorization", "Basic eDp5", "cookie", "user_session=abc", "User-Agent", "git/2.50"),
 		})
 		got := resp.GetModifiedRequest().GetHeaders()
-		if resp.GetAction() != cont || len(got) != 1 || got["User-Agent"] == nil {
+		if resp.GetAction() != cont || !slices.Equal(headerNames(got), []string{"User-Agent"}) {
+			t.Fatalf("response = %v", resp)
+		}
+	})
+
+	t.Run("strip removes a cookie on its own", func(t *testing.T) {
+		resp := call("github.com", &transformv1.HttpRequest{
+			Url: "/ozen/infra", Host: "github.com", RemoteAddr: dev1Addr,
+			Headers: headers("Cookie", "user_session=abc", "User-Agent", "curl/8"),
+		})
+		if got := resp.GetModifiedRequest().GetHeaders(); resp.GetAction() != cont || !slices.Equal(headerNames(got), []string{"User-Agent"}) {
 			t.Fatalf("response = %v", resp)
 		}
 	})
 
 	t.Run("strip without credentials changes nothing", func(t *testing.T) {
-		resp := call(&transformv1.HttpRequest{
+		resp := call("github.com", &transformv1.HttpRequest{
 			Url: "/torvalds/linux.git/info/refs", Host: "github.com", RemoteAddr: dev1Addr,
 			Headers: headers("User-Agent", "git/2.50"),
 		})
@@ -99,10 +124,21 @@ func TestServiceTransformRequest(t *testing.T) {
 		}
 	})
 
+	t.Run("plain HTTP gets no token", func(t *testing.T) {
+		resp := call("", &transformv1.HttpRequest{
+			Url: "http://api.github.com/repos/ozen/sidepulse", Host: "api.github.com", RemoteAddr: dev1Addr,
+			Headers: headers("User-Agent", "curl/8", "Authorization", "Bearer x"),
+		})
+		got := resp.GetModifiedRequest().GetHeaders()
+		if resp.GetAction() != cont || !slices.Equal(headerNames(got), []string{"User-Agent"}) || resp.GetAnnotations()["reason"] != "not_tls" {
+			t.Fatalf("response = %v", resp)
+		}
+	})
+
 	t.Run("credentials alone are refused", func(t *testing.T) {
-		resp := call(&transformv1.HttpRequest{
+		resp := call("github.com", &transformv1.HttpRequest{
 			Url: "/torvalds/linux.git/info/refs", Host: "github.com", RemoteAddr: dev1Addr,
-			Headers: headers("Authorization", "Basic eDp5"),
+			Headers: headers("Authorization", "Basic eDp5", "Cookie", "a=b"),
 		})
 		if resp.GetAction() != reject || resp.GetResponse().GetStatusCode() != 400 {
 			t.Fatalf("response = %v", resp)
@@ -110,15 +146,22 @@ func TestServiceTransformRequest(t *testing.T) {
 	})
 
 	t.Run("unknown caller is rejected with a message", func(t *testing.T) {
-		resp := call(&transformv1.HttpRequest{Url: "/graphql", Host: "api.github.com", RemoteAddr: otherAddr})
+		resp := call("api.github.com", &transformv1.HttpRequest{Url: "/graphql", Host: "api.github.com", RemoteAddr: otherAddr})
 		r := resp.GetResponse()
 		if resp.GetAction() != reject || r.GetStatusCode() != 403 || string(r.GetBody()) != "github-app-broker: this client is not a configured caller\n" {
 			t.Fatalf("response = %v", resp)
 		}
 	})
 
+	t.Run("CONNECT is left alone", func(t *testing.T) {
+		resp := call("api.github.com", &transformv1.HttpRequest{Method: "CONNECT", Host: "api.github.com:443", RemoteAddr: dev1Addr})
+		if resp.GetAction() != cont || resp.GetModifiedRequest() != nil {
+			t.Fatalf("response = %v", resp)
+		}
+	})
+
 	t.Run("other hosts are left alone", func(t *testing.T) {
-		resp := call(&transformv1.HttpRequest{Url: "/", Host: "example.com", RemoteAddr: otherAddr, Headers: headers("Authorization", "Bearer x")})
+		resp := call("example.com", &transformv1.HttpRequest{Url: "/", Host: "example.com", RemoteAddr: otherAddr, Headers: headers("Authorization", "Bearer x")})
 		if resp.GetAction() != cont || resp.GetModifiedRequest() != nil {
 			t.Fatalf("response = %v", resp)
 		}
@@ -130,4 +173,8 @@ func TestServiceTransformRequest(t *testing.T) {
 			t.Fatalf("response = %v, %v", resp, err)
 		}
 	})
+
+	if _, mints, _ := f.counts(); mints != 1 {
+		t.Errorf("mints = %d, want 1: only the injected request needs a token", mints)
+	}
 }

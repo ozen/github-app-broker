@@ -90,10 +90,10 @@ type Caller struct {
 type Grant struct {
 	// App names the App, from apps, that is installed on Owner.
 	App string `yaml:"app"`
-	// Owner is the user or organization that owns the repositories.
+	// Owner is the user or organization that owns the repositories. The
+	// broker looks up the App's installation on Owner, so a grant can't name
+	// another account's installation.
 	Owner string `yaml:"owner"`
-	// InstallationID skips looking up the App's installation on Owner.
-	InstallationID int64 `yaml:"installation_id"`
 	// Repositories the caller's tokens cover, by name, without the owner.
 	Repositories []string `yaml:"repositories"`
 	// Permissions the caller's tokens carry, such as contents: write. They
@@ -148,6 +148,11 @@ func Parse(data []byte, baseDir string) (*Config, error) {
 			return nil, errors.New("the configuration is empty")
 		}
 		return nil, err
+	}
+	// A second document would be silently ignored, which hides edits that
+	// were meant to take effect.
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, errors.New("the configuration must be a single YAML document")
 	}
 	if err := cfg.resolve(baseDir); err != nil {
 		return nil, err
@@ -304,9 +309,6 @@ func (g *Grant) check(apps map[string]*App) error {
 	}
 	if !ValidOwner(g.Owner) {
 		return fmt.Errorf("owner: %q is not a GitHub user or organization name", g.Owner)
-	}
-	if g.InstallationID < 0 {
-		return errors.New("installation_id: must be positive")
 	}
 	if len(g.Repositories) == 0 {
 		return errors.New("repositories: at least one repository is required")

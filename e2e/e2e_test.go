@@ -16,6 +16,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -52,7 +53,6 @@ callers:
     grants:
       - app: test
         owner: octocat
-        installation_id: 1
         repositories: [Hello-World]
         permissions: {contents: read}
 `
@@ -94,10 +94,14 @@ func TestBehindIronProxy(t *testing.T) {
 	caPool := writeCA(t, dir)
 	writeAppKey(t, dir)
 
-	// A fake token endpoint that hands out tokens GitHub doesn't know.
+	// A fake App API that hands out tokens GitHub doesn't know.
 	tokens := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/installation") {
+			fmt.Fprint(w, `{"id":1,"account":{"login":"octocat"}}`)
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
-		fmt.Fprintf(w, `{"token":"ghs_e2eNotARealToken","expires_at":%q}`, time.Now().Add(time.Hour).Format(time.RFC3339))
+		fmt.Fprintf(w, `{"token":%q,"expires_at":%q}`, fakeToken, time.Now().Add(time.Hour).Format(time.RFC3339))
 	}))
 	t.Cleanup(tokens.Close)
 
@@ -138,6 +142,8 @@ func TestBehindIronProxy(t *testing.T) {
 
 	client := &http.Client{
 		Timeout: 30 * time.Second,
+		// Show GitHub's redirect from plain HTTP instead of following it.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: &http.Transport{
 			Proxy:           http.ProxyURL(&url.URL{Scheme: "http", Host: tunnel}),
 			TLSClientConfig: &tls.Config{RootCAs: caPool},
@@ -178,13 +184,27 @@ func TestBehindIronProxy(t *testing.T) {
 	if status, _ := get("https://github.com/torvalds/linux.git/info/refs?service=git-upload-pack", "Basic eDp5"); status != 200 {
 		t.Errorf("other repository over git: %d; want 200", status)
 	}
-	if !strings.Contains(audit.String(), `"decision":"inject"`) || !strings.Contains(audit.String(), `"decision":"strip"`) {
-		t.Errorf("iron-proxy's audit log lacks the broker's annotations")
+	// Plain HTTP to a granted repository: iron-proxy would forward it
+	// unencrypted, so the broker adds no token, and GitHub redirects the
+	// anonymous request to HTTPS.
+	if status, body := get("http://api.github.com/repos/octocat/Hello-World", ""); status != http.StatusMovedPermanently {
+		t.Errorf("plain HTTP: %d %s; want GitHub's 301 to HTTPS", status, body)
 	}
-	if strings.Contains(audit.String(), "ghs_e2eNotARealToken") {
-		t.Errorf("iron-proxy's audit log holds the token")
+
+	log := audit.String()
+	for _, want := range []string{`"decision":"inject"`, `"decision":"strip"`, `"reason":"not_tls"`} {
+		if !strings.Contains(log, want) {
+			t.Errorf("iron-proxy's audit log lacks %s", want)
+		}
+	}
+	for _, token := range []string{fakeToken, base64.StdEncoding.EncodeToString([]byte("x-access-token:" + fakeToken))} {
+		if strings.Contains(log, token) {
+			t.Errorf("iron-proxy's audit log holds the token as %s", token)
+		}
 	}
 }
+
+const fakeToken = "ghs_e2eNotARealToken"
 
 func writeCA(t *testing.T, dir string) *x509.CertPool {
 	t.Helper()

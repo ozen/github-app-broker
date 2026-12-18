@@ -82,7 +82,6 @@ callers:
         permissions: {contents: read}
       - app: agents
         owner: ozen-org
-        installation_id: 42
         repositories: [api]
         permissions: {contents: write}
 `
@@ -169,7 +168,8 @@ func TestParseInvalid(t *testing.T) {
 		{"bad permission level", "permissions: {contents: read}", "permissions: {contents: all}", "not read, write or admin"},
 		{"bad permission name", "permissions: {contents: read}", "permissions: {Contents: read}", "not a permission name"},
 		{"default owner without grant", "default_owner: ozen-org", "default_owner: elsewhere", "has no grant"},
-		{"negative installation", "installation_id: 42", "installation_id: -1", "must be positive"},
+		{"second document", validConfig, validConfig + "---\nlisten: /run/other.sock\n", "a single YAML document"},
+		{"installation ID", "        repositories: [api]", "        installation_id: 42\n        repositories: [api]", "field installation_id not found"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

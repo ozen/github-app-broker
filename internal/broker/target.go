@@ -2,6 +2,7 @@ package broker
 
 import (
 	"net"
+	"net/url"
 	"strings"
 
 	"github.com/ozen/github-app-broker/internal/config"
@@ -31,13 +32,20 @@ var githubHosts = map[string]githubHost{
 	"uploads.github.com": {paths: apiPaths},
 }
 
-// lookupHost returns the GitHub host a request's Host header names, if any.
-func lookupHost(host string) (githubHost, bool) {
+// lookupHost returns the GitHub host a request's Host header names, and its
+// canonical name, if it is one.
+func lookupHost(host string) (githubHost, string, bool) {
+	name := canonicalHost(host)
+	h, ok := githubHosts[name]
+	return h, name, ok
+}
+
+// canonicalHost lowercases a host name and drops its port and trailing dot.
+func canonicalHost(host string) string {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	h, ok := githubHosts[strings.TrimSuffix(strings.ToLower(host), ".")]
-	return h, ok
+	return strings.TrimSuffix(strings.ToLower(host), ".")
 }
 
 type targetKind int
@@ -59,18 +67,27 @@ type target struct {
 	repo  string
 }
 
-// parseTarget finds the repository an escaped URL path names. Names that
-// aren't valid GitHub names, including percent-encoded ones, name nothing.
+// parseTarget finds the repository an escaped URL path names. It decodes the
+// path the way a server would, so /%72epos/OWNER/REPO and /Repos/OWNER/REPO
+// name the same repository as /repos/OWNER/REPO, and a path that could be read
+// more than one way names nothing.
 func parseTarget(style pathStyle, escapedPath string) target {
-	segs := strings.Split(strings.TrimPrefix(escapedPath, "/"), "/")
+	segs, ok := pathSegments(escapedPath)
+	if !ok {
+		return target{}
+	}
 	switch style {
 	case webPaths:
 		if len(segs) < 2 {
 			return target{}
 		}
-		return repository(segs[0], strings.TrimSuffix(segs[1], ".git"))
+		repo := segs[1]
+		if len(repo) > len(".git") && strings.EqualFold(repo[len(repo)-len(".git"):], ".git") {
+			repo = repo[:len(repo)-len(".git")]
+		}
+		return repository(segs[0], repo)
 	case apiPaths:
-		if segs[0] != "repos" {
+		if !strings.EqualFold(segs[0], "repos") {
 			return target{kind: accountTarget}
 		}
 		if len(segs) < 3 {
@@ -79,6 +96,29 @@ func parseTarget(style pathStyle, escapedPath string) target {
 		return repository(segs[1], segs[2])
 	}
 	return target{}
+}
+
+// pathSegments splits an escaped path and decodes each segment. It fails on
+// invalid escapes, empty segments other than a trailing slash's, dot
+// segments, and segments that decode to a slash or backslash. The root path
+// is one empty segment.
+func pathSegments(escapedPath string) ([]string, bool) {
+	rest, ok := strings.CutPrefix(escapedPath, "/")
+	if !ok {
+		return nil, false
+	}
+	segs := strings.Split(strings.TrimSuffix(rest, "/"), "/")
+	if len(segs) == 1 && segs[0] == "" {
+		return segs, true
+	}
+	for i, s := range segs {
+		decoded, err := url.PathUnescape(s)
+		if err != nil || decoded == "" || decoded == "." || decoded == ".." || strings.ContainsAny(decoded, `/\`) {
+			return nil, false
+		}
+		segs[i] = decoded
+	}
+	return segs, true
 }
 
 func repository(owner, repo string) target {

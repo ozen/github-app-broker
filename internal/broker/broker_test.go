@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -51,11 +52,13 @@ callers:
         permissions: {contents: read}
       - app: agents
         owner: ozen-org
-        installation_id: 77
         repositories: [api]
         permissions: {contents: write}
 `
 )
+
+// installations are the fake GitHub's installation IDs, by owner.
+var installations = map[string]int64{"ozen": 42, "ozen-org": 77}
 
 var (
 	keyOnce sync.Once
@@ -113,14 +116,16 @@ func newFakeGitHub(t *testing.T, clk *clock) *fakeGitHub {
 	f := &fakeGitHub{clock: clk}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/{owner}/{repo}/installation", func(w http.ResponseWriter, r *http.Request) {
+		owner := r.PathValue("owner")
 		f.mu.Lock()
-		f.lookups = append(f.lookups, r.PathValue("owner")+"/"+r.PathValue("repo"))
+		f.lookups = append(f.lookups, owner+"/"+r.PathValue("repo"))
 		f.mu.Unlock()
-		if r.PathValue("owner") != "ozen" {
+		id, ok := installations[owner]
+		if !ok {
 			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
 			return
 		}
-		fmt.Fprint(w, `{"id":42}`)
+		fmt.Fprintf(w, `{"id":%d,"account":{"login":%q}}`, id, owner)
 	})
 	mux.HandleFunc("POST /app/installations/{id}/access_tokens", func(w http.ResponseWriter, r *http.Request) {
 		req := mintRequest{InstallationID: r.PathValue("id")}
@@ -130,7 +135,7 @@ func newFakeGitHub(t *testing.T, clk *clock) *fakeGitHub {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if f.failMint {
-			http.Error(w, `{"message":"Server Error"}`, http.StatusInternalServerError)
+			http.Error(w, `{"message":"Server Error with internal details"}`, http.StatusInternalServerError)
 			return
 		}
 		f.mints = append(f.mints, req)
@@ -160,6 +165,12 @@ func (f *fakeGitHub) counts() (lookups, mints, revoked int) {
 	return len(f.lookups), len(f.mints), len(f.revoked)
 }
 
+func (f *fakeGitHub) revokedTokens() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Sorted(slices.Values(f.revoked))
+}
+
 // loadConfig writes the configuration and its files and parses it.
 func loadConfig(t *testing.T, f *fakeGitHub, conf string) *config.Config {
 	t.Helper()
@@ -185,102 +196,155 @@ func newBroker(t *testing.T) (*Broker, *fakeGitHub, *clock) {
 	return b, f, clk
 }
 
+// get is a GET over TLS for host, as iron-proxy passes on a request it
+// intercepted.
+func get(host, target, remoteAddr string, auth ...string) Request {
+	return Request{Method: http.MethodGet, Host: host, URL: target, SNI: canonicalHost(host), RemoteAddr: remoteAddr, Authorization: auth}
+}
+
 func basic(token string) string {
 	return "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
 }
 
 func TestDecide(t *testing.T) {
+	plaintext := get("api.github.com", "/repos/ozen/sidepulse", dev1Addr)
+	plaintext.SNI = ""
+	fronted := get("api.github.com", "/repos/ozen/sidepulse", dev1Addr)
+	fronted.SNI = "github.com"
+	connect := get("api.github.com:443", "", dev1Addr)
+	connect.Method = http.MethodConnect
+
 	cases := []struct {
 		name       string
 		req        Request
 		action     Action
 		auth       string
 		status     int
+		message    string
 		annotation map[string]string
 	}{
 		{
 			name:       "git push to a granted repository",
-			req:        Request{Host: "github.com", URL: "/ozen/sidepulse.git/git-receive-pack", RemoteAddr: dev1Addr},
+			req:        get("github.com", "/ozen/sidepulse.git/git-receive-pack", dev1Addr),
 			action:     Inject,
 			auth:       basic("ghs_1"),
 			annotation: map[string]string{"caller": "dev1", "target": "ozen/sidepulse", "decision": "inject", "owner": "ozen", "token_expires_at": "2026-12-18T13:00:00Z"},
 		},
 		{
 			name:   "API call, names in another case",
-			req:    Request{Host: "api.github.com", URL: "https://api.github.com/repos/OZEN/DevTools/pulls", RemoteAddr: dev1Addr},
+			req:    get("api.github.com", "https://api.github.com/repos/OZEN/DevTools/pulls", dev1Addr),
 			action: Inject,
 			auth:   "Bearer ghs_1",
+		},
+		{
+			name:   "API call with an encoded prefix",
+			req:    get("api.github.com", "/%72epos/ozen/infra", dev1Addr),
+			action: Strip,
 		},
 		{
 			name:   "GraphQL gets the only grant",
-			req:    Request{Host: "api.github.com", URL: "/graphql", RemoteAddr: dev1Addr},
+			req:    get("api.github.com", "/graphql", dev1Addr),
 			action: Inject,
 			auth:   "Bearer ghs_1",
 		},
 		{
-			name:       "repository outside the grant",
-			req:        Request{Host: "github.com", URL: "/ozen/infra.git/info/refs", RemoteAddr: dev1Addr},
+			name:       "plain HTTP gets no token",
+			req:        plaintext,
 			action:     Strip,
-			annotation: map[string]string{"caller": "dev1", "target": "ozen/infra", "decision": "strip"},
+			annotation: map[string]string{"decision": "strip", "reason": "not_tls"},
+		},
+		{
+			name:       "TLS for another host gets no token",
+			req:        fronted,
+			action:     Strip,
+			annotation: map[string]string{"reason": "not_tls"},
+		},
+		{
+			name:       "CONNECT is left alone",
+			req:        connect,
+			action:     Ignore,
+			annotation: map[string]string{"decision": "ignore"},
+		},
+		{
+			name:       "repository outside the grant",
+			req:        get("github.com", "/ozen/infra.git/info/refs", dev1Addr),
+			action:     Strip,
+			annotation: map[string]string{"caller": "dev1", "target": "ozen/infra", "decision": "strip", "reason": "not_granted"},
 		},
 		{
 			name:   "public repository of another owner",
-			req:    Request{Host: "github.com", URL: "/torvalds/linux.git/info/refs", RemoteAddr: dev1Addr},
+			req:    get("github.com", "/torvalds/linux.git/info/refs", dev1Addr),
 			action: Strip,
 		},
 		{
 			name:   "github.com page outside any repository",
-			req:    Request{Host: "github.com", URL: "/settings/tokens", RemoteAddr: dev1Addr},
+			req:    get("github.com", "/settings/tokens", dev1Addr),
+			action: Strip,
+		},
+		{
+			name:   "ambiguous API path",
+			req:    get("api.github.com", "//repos/ozen/sidepulse", dev1Addr),
+			action: Strip,
+		},
+		{
+			name:   "ambiguous path in an absolute URL",
+			req:    get("api.github.com", "https://api.github.com//repos/ozen/sidepulse", dev1Addr),
+			action: Strip,
+		},
+		{
+			name:   "absolute URL with another scheme",
+			req:    get("api.github.com", "ftp://api.github.com/graphql", dev1Addr),
 			action: Strip,
 		},
 		{
 			name:   "unparseable target",
-			req:    Request{Host: "api.github.com", URL: "%zz", RemoteAddr: dev1Addr},
+			req:    get("api.github.com", "%zz", dev1Addr),
 			action: Strip,
 		},
 		{
 			name:       "not a GitHub host",
-			req:        Request{Host: "example.com", URL: "/", RemoteAddr: otherAddr},
+			req:        get("example.com", "/", otherAddr),
 			action:     Ignore,
 			annotation: map[string]string{"decision": "ignore"},
 		},
 		{
 			name:       "unknown address",
-			req:        Request{Host: "github.com", URL: "/ozen/sidepulse.git/info/refs", RemoteAddr: otherAddr},
+			req:        get("github.com", "/ozen/sidepulse.git/info/refs", otherAddr),
 			action:     Reject,
 			status:     http.StatusForbidden,
 			annotation: map[string]string{"decision": "reject", "reason": "unknown_caller"},
 		},
 		{
 			name:   "placeholder as a Bearer token, from anywhere",
-			req:    Request{Host: "api.github.com", URL: "/repos/ozen/sidepulse", RemoteAddr: otherAddr, Authorization: []string{"Bearer " + dev2Token}},
+			req:    get("api.github.com", "/repos/ozen/sidepulse", otherAddr, "Bearer "+dev2Token),
 			action: Inject,
 			auth:   "Bearer ghs_2",
 		},
 		{
 			name:   "placeholder as git's Basic password",
-			req:    Request{Host: "github.com", URL: "/ozen-org/api.git/info/refs", RemoteAddr: otherAddr, Authorization: []string{basic(dev2Token)}},
+			req:    get("github.com", "/ozen-org/api.git/info/refs", otherAddr, basic(dev2Token)),
 			action: Inject,
 			auth:   basic("ghs_3"),
 		},
 		{
 			name:   "GraphQL gets the default owner's grant",
-			req:    Request{Host: "api.github.com", URL: "/graphql", RemoteAddr: otherAddr, Authorization: []string{"token " + dev2Token}},
+			req:    get("api.github.com", "/graphql", otherAddr, "token "+dev2Token),
 			action: Inject,
 			auth:   "Bearer ghs_3",
 		},
 		{
 			name:   "wrong placeholder",
-			req:    Request{Host: "api.github.com", URL: "/graphql", RemoteAddr: otherAddr, Authorization: []string{"Bearer placeholder-for-dev2-0123456780"}},
+			req:    get("api.github.com", "/graphql", otherAddr, "Bearer placeholder-for-dev2-0123456780"),
 			action: Reject,
 			status: http.StatusForbidden,
 		},
 		{
-			name:       "matches two callers",
-			req:        Request{Host: "api.github.com", URL: "/graphql", RemoteAddr: dev1Addr, Authorization: []string{"Bearer " + dev2Token}},
+			name:       "matches two callers, without telling them their names",
+			req:        get("api.github.com", "/graphql", dev1Addr, "Bearer "+dev2Token),
 			action:     Reject,
 			status:     http.StatusForbidden,
-			annotation: map[string]string{"reason": "ambiguous_caller"},
+			message:    "github-app-broker: this request matches more than one caller",
+			annotation: map[string]string{"reason": "ambiguous_caller", "callers": "dev1,dev2"},
 		},
 	}
 	b, f, _ := newBroker(t)
@@ -290,6 +354,9 @@ func TestDecide(t *testing.T) {
 		d := b.Decide(context.Background(), tc.req)
 		if d.Action != tc.action || d.Authorization != tc.auth || d.Status != tc.status {
 			t.Errorf("%s: decision = %+v, want action %v, auth %q, status %d", tc.name, d, tc.action, tc.auth, tc.status)
+		}
+		if tc.message != "" && d.Message != tc.message {
+			t.Errorf("%s: message = %q, want %q", tc.name, d.Message, tc.message)
 		}
 		for k, v := range tc.annotation {
 			if d.Annotations[k] != v {
@@ -303,8 +370,8 @@ func TestDecide(t *testing.T) {
 		}
 	}
 	lookups, mints, _ := f.counts()
-	if lookups != 2 || mints != 3 {
-		t.Errorf("lookups = %d, mints = %d; want 2 and 3 (ozen-org's installation ID is configured)", lookups, mints)
+	if lookups != 3 || mints != 3 {
+		t.Errorf("lookups = %d, mints = %d; want 3 each, one per grant", lookups, mints)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -322,7 +389,7 @@ func TestDecide(t *testing.T) {
 
 func TestTokenRefresh(t *testing.T) {
 	b, f, clk := newBroker(t)
-	req := Request{Host: "api.github.com", URL: "/graphql", RemoteAddr: dev1Addr}
+	req := get("api.github.com", "/graphql", dev1Addr)
 
 	if d := b.Decide(context.Background(), req); d.Authorization != "Bearer ghs_1" {
 		t.Fatalf("first token = %q", d.Authorization)
@@ -350,15 +417,48 @@ func TestTokenRefresh(t *testing.T) {
 	if d.Action != Reject || d.Status != http.StatusBadGateway || d.Annotations["reason"] != "token_unavailable" {
 		t.Fatalf("with GitHub failing and the token expired, decision = %+v, want a 502", d)
 	}
-	if !strings.Contains(d.Message, "500 Server Error") {
-		t.Errorf("message = %q, want GitHub's error", d.Message)
+	if want := "github-app-broker: could not get a token for dev1 in ozen: GitHub answered 500; see the broker's log"; d.Message != want {
+		t.Errorf("message = %q, want %q, without GitHub's own text", d.Message, want)
+	}
+}
+
+func TestRetiringRevokesReplacedTokens(t *testing.T) {
+	b, f, clk := newBroker(t)
+	req := get("api.github.com", "/graphql", dev1Addr)
+	b.Decide(context.Background(), req) // ghs_1
+	clk.Advance(51 * time.Minute)
+	b.Decide(context.Background(), req) // ghs_2 replaces ghs_1, which has 9 minutes left
+
+	withoutDev1 := strings.Replace(testConfig, `  dev1:
+    sources: [10.20.30.11]
+    grants:
+      - app: agents
+        owner: ozen
+        repositories: [sidepulse, devtools]
+        permissions: {contents: write, pull_requests: write}
+`, "", 1)
+	_, retire := b.Next(loadConfig(t, f, withoutDev1))
+	retire(context.Background())
+	if got := f.revokedTokens(); !slices.Equal(got, []string{"ghs_1", "ghs_2"}) {
+		t.Errorf("revoked = %v, want the replaced token and the current one", got)
+	}
+
+	// A replaced token that has expired isn't revoked.
+	b, f, clk = newBroker(t)
+	b.Decide(context.Background(), req) // ghs_1
+	clk.Advance(51 * time.Minute)
+	b.Decide(context.Background(), req) // ghs_2
+	clk.Advance(10 * time.Minute)       // ghs_1 has expired
+	b.RevokeAll(context.Background())
+	if got := f.revokedTokens(); !slices.Equal(got, []string{"ghs_2"}) {
+		t.Errorf("revoked = %v, want only the current token", got)
 	}
 }
 
 func TestNextKeepsUnchangedGrantsAndRevokesTheRest(t *testing.T) {
 	b, f, _ := newBroker(t)
-	dev1 := Request{Host: "api.github.com", URL: "/graphql", RemoteAddr: dev1Addr}
-	dev2 := Request{Host: "api.github.com", URL: "/graphql", RemoteAddr: otherAddr, Authorization: []string{"Bearer " + dev2Token}}
+	dev1 := get("api.github.com", "/graphql", dev1Addr)
+	dev2 := get("api.github.com", "/graphql", otherAddr, "Bearer "+dev2Token)
 	b.Decide(context.Background(), dev1) // ghs_1
 	b.Decide(context.Background(), dev2) // ghs_2, dev2 in ozen-org
 
@@ -371,7 +471,6 @@ func TestNextKeepsUnchangedGrantsAndRevokesTheRest(t *testing.T) {
         permissions: {contents: read}
       - app: agents
         owner: ozen-org
-        installation_id: 77
         repositories: [api]
         permissions: {contents: write}
 `, `    grants:
@@ -383,8 +482,8 @@ func TestNextKeepsUnchangedGrantsAndRevokesTheRest(t *testing.T) {
 	next, retire := b.Next(loadConfig(t, f, changed))
 	retire(context.Background())
 
-	if _, _, revoked := f.counts(); revoked != 1 || f.revoked[0] != "ghs_2" {
-		t.Fatalf("revoked = %v, want only ozen-org's token", f.revoked)
+	if got := f.revokedTokens(); !slices.Equal(got, []string{"ghs_2"}) {
+		t.Fatalf("revoked = %v, want only ozen-org's token", got)
 	}
 	if d := next.Decide(context.Background(), dev1); d.Authorization != "Bearer ghs_1" {
 		t.Errorf("dev1 token after reload = %q, want the cached one", d.Authorization)
