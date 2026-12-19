@@ -42,6 +42,7 @@ import (
 
 const brokerConfig = `
 listen: %s
+graphql_bodies: true
 github: {api_url: %q}
 apps:
   test:
@@ -55,6 +56,11 @@ callers:
         owner: octocat
         repositories: [Hello-World]
         permissions: {contents: read}
+      - app: test
+        owner: github
+        repositories: [docs]
+        permissions: {contents: read}
+    default_owner: octocat
 `
 
 const proxyConfig = `
@@ -62,7 +68,7 @@ dns: {enabled: false}
 proxy:
   http_listen: 127.0.0.1:0
   https_listen: 127.0.0.1:0
-  tunnel_listen: %s
+  tunnel_listen: %[1]s
 tls:
   ca_cert: ca.crt
   ca_key: ca.key
@@ -73,8 +79,17 @@ transforms:
       domains: [github.com, api.github.com]
   - name: grpc
     config:
+      name: github-app-broker-graphql
+      target: unix://%[2]s
+      send_request_body: true
+      rules:
+        - host: api.github.com
+          methods: [POST]
+          paths: [/graphql]
+  - name: grpc
+    config:
       name: github-app-broker
-      target: unix://%s
+      target: unix://%[2]s
       rules:
         - host: github.com
         - host: api.github.com
@@ -97,7 +112,8 @@ func TestBehindIronProxy(t *testing.T) {
 	// A fake App API that hands out tokens GitHub doesn't know.
 	tokens := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/installation") {
-			fmt.Fprint(w, `{"id":1,"account":{"login":"octocat"}}`)
+			owner := strings.Split(r.URL.Path, "/")[2]
+			fmt.Fprintf(w, `{"id":%d,"account":{"login":%q}}`, len(owner), owner)
 			return
 		}
 		w.WriteHeader(http.StatusCreated)
@@ -149,9 +165,9 @@ func TestBehindIronProxy(t *testing.T) {
 			TLSClientConfig: &tls.Config{RootCAs: caPool},
 		},
 	}
-	get := func(rawURL, auth string) (int, string) {
+	send := func(method, rawURL, auth, body string) (int, string) {
 		t.Helper()
-		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+		req, err := http.NewRequest(method, rawURL, strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -159,13 +175,20 @@ func TestBehindIronProxy(t *testing.T) {
 		if auth != "" {
 			req.Header.Set("Authorization", auth)
 		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer resp.Body.Close()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16)) // only used in messages
-		return resp.StatusCode, string(body)
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16)) // only used in messages
+		return resp.StatusCode, string(respBody)
+	}
+	get := func(rawURL, auth string) (int, string) {
+		t.Helper()
+		return send(http.MethodGet, rawURL, auth, "")
 	}
 
 	// Granted repository: the broker adds its (fake) token, so GitHub says
@@ -190,9 +213,22 @@ func TestBehindIronProxy(t *testing.T) {
 	if status, body := get("http://api.github.com/repos/octocat/Hello-World", ""); status != http.StatusMovedPermanently {
 		t.Errorf("plain HTTP: %d %s; want GitHub's 301 to HTTPS", status, body)
 	}
+	// GraphQL naming the second grant's owner: the transform with bodies
+	// adds that grant's (fake) token, and the other leaves the request alone.
+	query := `{"query":"query($owner: String!) { repositoryOwner(login: $owner) { id } }","variables":{"owner":"github"}}`
+	if status, body := send(http.MethodPost, "https://api.github.com/graphql", "Bearer bogus", query); status != 401 || !strings.Contains(body, "Bad credentials") {
+		t.Errorf("GraphQL: %d %s; want 401 Bad credentials", status, body)
+	}
+	// A GraphQL request larger than iron-proxy's max_request_body_bytes,
+	// 1 MiB by default, which it would forward cut off.
+	large := `{"query":"{ viewer { login } }","variables":{"pad":"` + strings.Repeat("x", 3<<19) + `"}}`
+	if status, body := send(http.MethodPost, "https://api.github.com/graphql", "", large); status != http.StatusRequestEntityTooLarge {
+		t.Errorf("large GraphQL request: %d %s; want 413 from the broker", status, body)
+	}
 
 	log := audit.String()
-	for _, want := range []string{`"decision":"inject"`, `"decision":"strip"`, `"reason":"not_tls"`} {
+	for _, want := range []string{`"decision":"inject"`, `"decision":"strip"`, `"reason":"not_tls"`,
+		`"owner":"github"`, `"owner_from":"request"`, `"reason":"graphql_elsewhere"`, `"reason":"body_cut_off"`} {
 		if !strings.Contains(log, want) {
 			t.Errorf("iron-proxy's audit log lacks %s", want)
 		}

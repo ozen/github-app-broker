@@ -184,3 +184,63 @@ func TestAPIErrorWithoutJSON(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestNodeOwner(t *testing.T) {
+	// The answers are GitHub's, as seen for each kind of node.
+	answers := map[string]string{
+		"R_repo":    `{"data":{"node":{"__typename":"Repository","owner":{"login":"Ozen"}}}}`,
+		"PR_pull":   `{"data":{"node":{"__typename":"PullRequest","repository":{"owner":{"login":"ozen-org"}}}}}`,
+		"U_user":    `{"data":{"node":{"__typename":"User"}}}`,
+		"R_hidden":  `{"data":{"node":null},"errors":[{"type":"NOT_FOUND","path":["node"],"message":"Could not resolve to a node with the global id of 'R_hidden'."}]}`,
+		"R_limited": `{"data":{"node":null},"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}`,
+	}
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/graphql" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer ghs_abc" {
+			t.Errorf("Authorization = %q, want the installation token", got)
+		}
+		var req struct {
+			Query     string            `json:"query"`
+			Variables map[string]string `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		if !strings.Contains(req.Query, "node(id: $id)") {
+			t.Errorf("query = %s", req.Query)
+		}
+		answer, ok := answers[req.Variables["id"]]
+		if !ok {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = io.WriteString(w, answer)
+	})
+	cases := []struct {
+		id      string
+		owner   string
+		found   bool
+		wantErr string
+	}{
+		{id: "R_repo", owner: "Ozen", found: true},
+		{id: "PR_pull", owner: "ozen-org", found: true},
+		{id: "U_user", owner: "", found: true},
+		{id: "R_hidden", found: false},
+		{id: "R_limited", wantErr: "RATE_LIMITED"},
+		{id: "R_outage", wantErr: "502"},
+	}
+	for _, tc := range cases {
+		owner, found, err := c.NodeOwner(context.Background(), "ghs_abc", tc.id)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%s: err = %v, want one mentioning %s", tc.id, err, tc.wantErr)
+			}
+			continue
+		}
+		if err != nil || owner != tc.owner || found != tc.found {
+			t.Errorf("%s: NodeOwner = %q, %v, %v; want %q, %v", tc.id, owner, found, err, tc.owner, tc.found)
+		}
+	}
+}

@@ -55,6 +55,11 @@ type Broker struct {
 	// revokeSlots caps the revocations in flight. A broker shares it with
 	// the brokers Next builds from it, so the cap holds across reloads.
 	revokeSlots chan struct{}
+	// graphQLBodies is config.Config.GraphQLBodies.
+	graphQLBodies bool
+	// nodes remembers the owners of the GraphQL nodes looked up. Like
+	// revokeSlots, it is shared across reloads.
+	nodes *nodeCache
 }
 
 type caller struct {
@@ -102,9 +107,11 @@ func New(cfg *config.Config, opts Options) *Broker {
 		opts.Now = time.Now
 	}
 	b := &Broker{
-		opts:        opts,
-		gh:          github.NewClient(cfg.GitHub.APIURL, opts.HTTPClient, opts.Now),
-		revokeSlots: make(chan struct{}, maxParallelRevocations),
+		opts:          opts,
+		gh:            github.NewClient(cfg.GitHub.APIURL, opts.HTTPClient, opts.Now),
+		revokeSlots:   make(chan struct{}, maxParallelRevocations),
+		graphQLBodies: cfg.GraphQLBodies,
+		nodes:         newNodeCache(),
 	}
 	for _, name := range slices.Sorted(maps.Keys(cfg.Callers)) {
 		cc := cfg.Callers[name]
@@ -145,6 +152,7 @@ func New(cfg *config.Config, opts Options) *Broker {
 func (b *Broker) Next(cfg *config.Config) (*Broker, *Retired) {
 	next := New(cfg, b.opts)
 	next.revokeSlots = b.revokeSlots
+	next.nodes = b.nodes
 	old := map[string]*tokenCache{}
 	for _, g := range b.grants() {
 		old[g.fingerprint] = g.cache
@@ -322,13 +330,20 @@ type Request struct {
 	RemoteAddr string
 	// Authorization holds the request's Authorization header values.
 	Authorization []string
+	// Body is the request's body, which iron-proxy sends only from a
+	// transform with send_request_body: for GraphQL requests.
+	Body []byte
+	// ContentLength is the request's Content-Length header, or 0 without
+	// one.
+	ContentLength int64
 }
 
 // Action is what to do with a request.
 type Action int
 
 const (
-	// Ignore leaves the request alone: it isn't a request to a GitHub host.
+	// Ignore leaves the request alone: it isn't a request to a GitHub host,
+	// or another transform decides it.
 	Ignore Action = iota
 	// Strip removes the request's credentials and forwards it.
 	Strip
@@ -360,6 +375,19 @@ func (b *Broker) Decide(ctx context.Context, req Request) Decision {
 	if !ok || req.Method == http.MethodConnect {
 		return Decision{Action: Ignore, Annotations: map[string]string{"decision": "ignore"}}
 	}
+	graphQL := isGraphQL(hostName, req.Method, req.URL)
+	if graphQL && len(req.Body) == 0 && b.graphQLBodies {
+		// This copy comes from the transform without bodies, before or after
+		// the one with them, which decides the request. Its credentials may
+		// already be that transform's token, so it isn't even identified.
+		return Decision{Action: Ignore, Annotations: map[string]string{"decision": "ignore", "reason": "graphql_elsewhere"}}
+	}
+	if graphQL && len(req.Body) > 0 && int64(len(req.Body)) < req.ContentLength {
+		// iron-proxy cuts off a body it reads at max_request_body_bytes, and
+		// would forward what is left.
+		return reject(http.StatusRequestEntityTooLarge, "body_cut_off", nil,
+			"github-app-broker: this GraphQL request is larger than iron-proxy's max_request_body_bytes, so it would reach GitHub cut off")
+	}
 	callers := b.identify(req.RemoteAddr, req.Authorization)
 	switch len(callers) {
 	case 0:
@@ -382,6 +410,9 @@ func (b *Broker) Decide(ctx context.Context, req Request) Decision {
 		t = parseTarget(host.paths, path)
 	}
 	ann := map[string]string{"caller": c.name, "target": t.String()}
+	if graphQL {
+		ann["target"] = "graphql"
+	}
 	// A token goes only into a request that came in over TLS for the same
 	// host, so that iron-proxy forwards it over TLS too.
 	if req.SNI == "" || canonicalHost(req.SNI) != hostName {
@@ -393,6 +424,12 @@ func (b *Broker) Decide(ctx context.Context, req Request) Decision {
 		g = c.grantFor(t.owner, t.repo)
 	case accountTarget:
 		g = c.defaultGrant
+		if graphQL && len(req.Body) > 0 {
+			var d *Decision
+			if g, d = b.graphQLGrant(ctx, c, req.Body, ann); d != nil {
+				return *d
+			}
+		}
 	}
 	if g == nil {
 		return b.strip(c, t, ann, "not_granted")

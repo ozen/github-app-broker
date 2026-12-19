@@ -153,6 +153,18 @@ func TestServiceTransformRequest(t *testing.T) {
 		}
 	})
 
+	t.Run("the body and its length reach the broker", func(t *testing.T) {
+		// iron-proxy cut the body off at its max_request_body_bytes.
+		resp := call("api.github.com", &transformv1.HttpRequest{
+			Method: "POST", Url: "/graphql", Host: "api.github.com", RemoteAddr: dev1Addr,
+			Headers: headers("Content-Length", "2000000", "User-Agent", "gh/2.80"),
+			Body:    []byte(`{"query":"mutation { createCommitOnBranch(`),
+		})
+		if resp.GetAction() != reject || resp.GetResponse().GetStatusCode() != 413 {
+			t.Fatalf("response = %v", resp)
+		}
+	})
+
 	t.Run("CONNECT is left alone", func(t *testing.T) {
 		resp := call("api.github.com", &transformv1.HttpRequest{Method: "CONNECT", Host: "api.github.com:443", RemoteAddr: dev1Addr})
 		if resp.GetAction() != cont || resp.GetModifiedRequest() != nil {

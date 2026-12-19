@@ -117,6 +117,23 @@ type fakeGitHub struct {
 	attempts []string
 	// beforeMint, if set, runs before a token is created, and may block.
 	beforeMint func(mintRequest)
+	// tokenOwners are the owners of the installations tokens were made for.
+	tokenOwners map[string]string
+	// nodes are the GraphQL nodes GitHub knows, by ID.
+	nodes map[string]fakeNode
+	// nodeLookups are the node IDs looked up, each with the owner of the
+	// token that asked.
+	nodeLookups []string
+	failNodes   bool
+}
+
+// fakeNode is a GraphQL node: a repository, or something in one, or neither
+// when repo is "".
+type fakeNode struct {
+	typename string
+	// repo is the node's repository, OWNER/NAME.
+	repo    string
+	private bool
 }
 
 func (f *fakeGitHub) setBeforeMint(hook func(mintRequest)) {
@@ -127,7 +144,7 @@ func (f *fakeGitHub) setBeforeMint(hook func(mintRequest)) {
 
 func newFakeGitHub(t *testing.T, clk *clock) *fakeGitHub {
 	t.Helper()
-	f := &fakeGitHub{clock: clk}
+	f := &fakeGitHub{clock: clk, tokenOwners: map[string]string{}, nodes: map[string]fakeNode{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /repos/{owner}/{repo}/installation", func(w http.ResponseWriter, r *http.Request) {
 		owner := r.PathValue("owner")
@@ -159,8 +176,48 @@ func newFakeGitHub(t *testing.T, clk *clock) *fakeGitHub {
 			return
 		}
 		f.mints = append(f.mints, req)
+		token := fmt.Sprintf("ghs_%d", len(f.mints))
+		for owner, id := range installations {
+			if fmt.Sprint(id) == req.InstallationID {
+				f.tokenOwners[token] = owner
+			}
+		}
 		w.WriteHeader(http.StatusCreated)
-		fmt.Fprintf(w, `{"token":"ghs_%d","expires_at":%q}`, len(f.mints), clk.Now().Add(time.Hour).Format(time.RFC3339))
+		fmt.Fprintf(w, `{"token":%q,"expires_at":%q}`, token, clk.Now().Add(time.Hour).Format(time.RFC3339))
+	})
+	// GraphQL node lookups, answered as GitHub does: a node in a private
+	// repository resolves only for a token of the repository's owner.
+	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Variables struct {
+				ID string `json:"id"`
+			} `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		tokenOwner := f.tokenOwners[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
+		f.nodeLookups = append(f.nodeLookups, req.Variables.ID+" as "+tokenOwner)
+		if f.failNodes {
+			http.Error(w, `{"message":"Server Error"}`, http.StatusBadGateway)
+			return
+		}
+		node, ok := f.nodes[req.Variables.ID]
+		owner, _, _ := strings.Cut(node.repo, "/")
+		if !ok || node.private && owner != tokenOwner {
+			fmt.Fprintf(w, `{"data":{"node":null},"errors":[{"type":"NOT_FOUND","path":["node"],"message":"Could not resolve to a node with the global id of '%s'."}]}`, req.Variables.ID)
+			return
+		}
+		switch {
+		case node.repo == "":
+			fmt.Fprintf(w, `{"data":{"node":{"__typename":%q}}}`, node.typename)
+		case node.typename == "Repository":
+			fmt.Fprintf(w, `{"data":{"node":{"__typename":"Repository","owner":{"login":%q}}}}`, owner)
+		default:
+			fmt.Fprintf(w, `{"data":{"node":{"__typename":%q,"repository":{"owner":{"login":%q}}}}}`, node.typename, owner)
+		}
 	})
 	mux.HandleFunc("DELETE /installation/token", func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
