@@ -338,3 +338,42 @@ func TestNodeCacheSurvivesReloads(t *testing.T) {
 		t.Errorf("lookups after a reload = %d, want 0", got)
 	}
 }
+
+func TestRESTOwnerRouting(t *testing.T) {
+	b, f := newGraphQLBroker(t)
+	ctx := context.Background()
+	cases := []struct {
+		name      string
+		addr      string
+		target    string
+		owner     string // whose token the request gets
+		ownerFrom string
+		action    Action
+	}{
+		{"gh search names the owner in a qualifier", dev3Addr, "/search/issues?q=repo%3AOzen-Org%2Fapi+type%3Apr", "ozen-org", "request", Inject},
+		{"an organization's path names it", dev3Addr, "/orgs/Ozen-Org/repos", "ozen-org", "request", Inject},
+		{"a user's path names them", dev3Addr, "/users/ozen/repos", "ozen", "request", Inject},
+		{"a path naming no owner gets the default grant", dev3Addr, "/user", "ozen", "default", Inject},
+		{"owners without a grant don't count", dev3Addr, "/orgs/cli/repos", "ozen", "default", Inject},
+		{"excluded repositories don't count", dev3Addr, "/search/issues?q=-repo%3Aozen-org%2Fapi+is%3Apr", "ozen", "default", Inject},
+		{"without a default owner, a named owner still counts", dev4Addr, "/orgs/ozen-org/repos", "ozen-org", "request", Inject},
+		{"without a default owner, a path naming none is stripped", dev4Addr, "/user", "", "default", Strip},
+		{"a caller with one grant always gets it", dev1Addr, "/orgs/ozen-org/repos", "ozen", "", Inject},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := b.Decide(ctx, get("api.github.com", tc.target, tc.addr))
+			if d.Action != tc.action || f.owner(d) != tc.owner {
+				t.Errorf("decision = %+v for %s's token, want %v with %s's", d, f.owner(d), tc.action, tc.owner)
+			}
+			if got := d.Annotations["owner_from"]; got != tc.ownerFrom {
+				t.Errorf("owner_from = %q, want %q", got, tc.ownerFrom)
+			}
+		})
+	}
+
+	d := b.Decide(ctx, get("api.github.com", "/search/issues?q=repo%3Aozen%2Fsidepulse+repo%3Aozen-org%2Fapi", dev3Addr))
+	if d.Action != Reject || d.Status != http.StatusBadRequest || !strings.Contains(d.Message, "several owners (ozen, ozen-org)") {
+		t.Errorf("search naming two owners: decision = %+v, want 400", d)
+	}
+}

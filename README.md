@@ -49,10 +49,14 @@ untouched. The broker:
 3. **Picks a grant.** For a repository in one of the caller's grants, it
    replaces the request's `Authorization` and `Cookie` headers with that
    grant's token: HTTP Basic for git on `github.com`, `Bearer` for the API.
-   For a GraphQL request, it reads the body to find the owner; see
-   [GraphQL](#graphql). For other API requests that name no repository,
-   such as `/user`, it uses the caller's only grant, or its
-   `default_owner`'s.
+   For an API request that names no repository, it uses the grant of the
+   owner the request names: in its path, as `/orgs/OWNER/...` and
+   `/users/OWNER/...` do, in a search's `repo:OWNER/NAME`, `org:`, `user:`
+   and `owner:` qualifiers, as `gh search` sends them, or, for GraphQL, in
+   its body; see [GraphQL](#graphql). A request naming no owner the caller
+   has a grant for, such as `/user`, gets the caller's only grant, or its
+   `default_owner`'s, and one naming several is rejected with 400, since no
+   token covers them all.
 4. **Removes credentials otherwise.** A repository outside the grants is
    forwarded without `Authorization` and `Cookie` headers, so public
    repositories still work and private ones return 404.
@@ -73,8 +77,8 @@ credentials. The response tells the caller GitHub's status code but nothing
 GitHub said; the broker's log has the details.
 
 Each decision is added to iron-proxy's audit log as annotations: `caller`,
-`target`, `decision`, `owner` and `token_expires_at`, and for GraphQL,
-`owner_from`: `request` or `default`. Tokens never appear in the annotations
+`target`, `decision`, `owner` and `token_expires_at`, and, for API requests
+that name no repository, `owner_from`: `request` or `default`. Tokens never appear in the annotations
 or in the broker's logs.
 
 ### GraphQL
@@ -98,11 +102,10 @@ body, in its variables and in the string arguments written into the query:
 
 Text in other strings, such as a comment's body, doesn't count, and neither do
 owners the caller has no grant for: GitHub shows their public repositories to
-any token. A request naming one granted owner gets that owner's grant, and
-one naming none gets the default grant. One naming several is rejected with
-400, since no token covers them all. If a lookup fails, the request is
-rejected with 502 rather than guess. A caller with one grant always gets it,
-without any of this.
+any token. As for other requests, one granted owner gets that owner's grant,
+none gets the default grant, and several are rejected. If a lookup fails,
+the request is rejected with 502 rather than guess. A caller with one grant
+always gets it, without any of this.
 
 iron-proxy reads a body for a transform only up to its
 `max_request_body_bytes`, 1 MiB by default, and would forward it cut off

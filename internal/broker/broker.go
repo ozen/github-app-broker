@@ -423,12 +423,17 @@ func (b *Broker) Decide(ctx context.Context, req Request) Decision {
 	case repoTarget:
 		g = c.grantFor(t.owner, t.repo)
 	case accountTarget:
-		g = c.defaultGrant
-		if graphQL && len(req.Body) > 0 {
-			var d *Decision
-			if g, d = b.graphQLGrant(ctx, c, req.Body, ann); d != nil {
-				return *d
-			}
+		var d *Decision
+		switch {
+		case graphQL && len(req.Body) > 0:
+			g, d = b.graphQLGrant(ctx, c, req.Body, ann)
+		case graphQL:
+			g = c.defaultGrant
+		default:
+			g, d = restGrant(c, req.URL, ann)
+		}
+		if d != nil {
+			return *d
 		}
 	}
 	if g == nil {
@@ -585,6 +590,15 @@ func authorization(host githubHost, token string) string {
 // as a request URI: url.Parse would read //repos/x as host "repos" and path
 // "/x".
 func escapedPath(target string) (string, bool) {
+	u, ok := requestURL(target)
+	if !ok {
+		return "", false
+	}
+	return u.EscapedPath(), true
+}
+
+// requestURL parses a request target, as escapedPath does.
+func requestURL(target string) (*url.URL, bool) {
 	var u *url.URL
 	var err error
 	if strings.HasPrefix(target, "/") {
@@ -592,13 +606,13 @@ func escapedPath(target string) (string, bool) {
 	} else {
 		u, err = url.Parse(target)
 		if err == nil && (u.Scheme != "http" && u.Scheme != "https" || u.Host == "") {
-			return "", false
+			return nil, false
 		}
 	}
 	if err != nil {
-		return "", false
+		return nil, false
 	}
-	return u.EscapedPath(), true
+	return u, true
 }
 
 func parseRemoteAddr(s string) netip.Addr {

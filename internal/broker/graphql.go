@@ -56,11 +56,8 @@ func isGraphQL(hostName, method, target string) bool {
 }
 
 // graphQLGrant picks the grant for a GraphQL request from the owners its body
-// names, directly or through node IDs, among the caller's grants. Owners
-// without a grant don't count: GitHub shows their public repositories to any
-// token. A request naming no granted owner gets the default grant, and one
-// naming several is rejected, since no token covers them all. A failed
-// lookup rejects the request too, rather than guess.
+// names, directly or through node IDs, as pickGrant does. A failed lookup
+// rejects the request, rather than guess.
 func (b *Broker) graphQLGrant(ctx context.Context, c *caller, body []byte, ann map[string]string) (*grant, *Decision) {
 	if len(c.grants) == 1 {
 		return c.grants[0], nil
@@ -99,21 +96,7 @@ func (b *Broker) graphQLGrant(ctx context.Context, c *caller, body []byte, ann m
 			}
 		}
 	}
-	switch len(owners) {
-	case 0:
-		ann["owner_from"] = "default"
-		return c.defaultGrant, nil
-	case 1:
-		ann["owner_from"] = "request"
-		for owner := range owners {
-			return c.grantForOwner(owner), nil
-		}
-	}
-	list := strings.Join(slices.Sorted(maps.Keys(owners)), ", ")
-	ann["owners"] = list
-	d := reject(http.StatusBadRequest, "several_owners", ann, fmt.Sprintf(
-		"github-app-broker: this GraphQL request names repositories of several owners (%s); a token covers one owner, so send a request per owner", list))
-	return nil, &d
+	return pickGrant(c, owners, ann)
 }
 
 // nodeOwner returns the lowercased login of the account that owns a node's
