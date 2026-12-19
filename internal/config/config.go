@@ -37,10 +37,16 @@ type Config struct {
 	// Listen is the path of the Unix socket iron-proxy connects to.
 	Listen string `yaml:"listen"`
 	// SocketMode is the socket's file mode, in octal. Default 0660.
-	SocketMode string             `yaml:"socket_mode"`
-	GitHub     GitHub             `yaml:"github"`
-	Apps       map[string]*App    `yaml:"apps"`
-	Callers    map[string]*Caller `yaml:"callers"`
+	SocketMode string `yaml:"socket_mode"`
+	// GraphQLBodies says that iron-proxy sends POST api.github.com/graphql
+	// requests, bodies included, through a grpc transform of their own. The
+	// broker then decides each GraphQL request there, from the owners and
+	// node IDs its body names, and leaves the copies that reach it without a
+	// body, from the other transform, alone.
+	GraphQLBodies bool               `yaml:"graphql_bodies"`
+	GitHub        GitHub             `yaml:"github"`
+	Apps          map[string]*App    `yaml:"apps"`
+	Callers       map[string]*Caller `yaml:"callers"`
 
 	// Mode is SocketMode, parsed.
 	Mode os.FileMode `yaml:"-"`
@@ -76,7 +82,8 @@ type Caller struct {
 	// header instead of a real token.
 	TokenFile string `yaml:"token_file"`
 	// DefaultOwner picks the grant for requests that name no repository, such
-	// as GraphQL, when the caller has grants for several owners.
+	// as GraphQL requests whose owner the broker can't tell, when the caller
+	// has grants for several owners.
 	DefaultOwner string   `yaml:"default_owner"`
 	Grants       []*Grant `yaml:"grants"`
 

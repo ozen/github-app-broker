@@ -157,6 +157,74 @@ func (c *Client) RevokeToken(ctx context.Context, token string) error {
 	return c.do(ctx, http.MethodDelete, "/installation/token", token, nil, nil)
 }
 
+// nodeOwnerQuery asks for the account that owns the repository a node is in.
+// Repository has an owner; the types in RepositoryNode, and the others listed,
+// have a repository.
+const nodeOwnerQuery = `query($id: ID!) {
+  node(id: $id) {
+    __typename
+    ... on Repository { owner { login } }
+    ... on RepositoryNode { repository { owner { login } } }
+    ... on Label { repository { owner { login } } }
+    ... on Milestone { repository { owner { login } } }
+    ... on Ref { repository { owner { login } } }
+    ... on Commit { repository { owner { login } } }
+    ... on PullRequestReviewThread { repository { owner { login } } }
+    ... on Release { repository { owner { login } } }
+    ... on CheckRun { repository { owner { login } } }
+    ... on CheckSuite { repository { owner { login } } }
+    ... on Deployment { repository { owner { login } } }
+  }
+}`
+
+// NodeOwner looks up a GraphQL node ID with token. found is false when GitHub
+// can't resolve the ID for that token: the node doesn't exist, or it is in a
+// repository the token doesn't cover. owner is the login of the account that
+// owns the node's repository, or "" for a node outside any repository, such
+// as a user.
+func (c *Client) NodeOwner(ctx context.Context, token, id string) (owner string, found bool, err error) {
+	body := struct {
+		Query     string            `json:"query"`
+		Variables map[string]string `json:"variables"`
+	}{nodeOwnerQuery, map[string]string{"id": id}}
+	type login struct {
+		Login string `json:"login"`
+	}
+	var out struct {
+		Data struct {
+			Node *struct {
+				Owner      *login `json:"owner"`
+				Repository *struct {
+					Owner login `json:"owner"`
+				} `json:"repository"`
+			} `json:"node"`
+		} `json:"data"`
+		Errors []struct {
+			Type string `json:"type"`
+		} `json:"errors"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/graphql", token, body, &out); err != nil {
+		return "", false, err
+	}
+	if node := out.Data.Node; node != nil {
+		switch {
+		case node.Owner != nil:
+			return node.Owner.Login, true, nil
+		case node.Repository != nil:
+			return node.Repository.Owner.Login, true, nil
+		}
+		return "", true, nil
+	}
+	// GitHub answers an ID it can't resolve with a null node and a
+	// NOT_FOUND error; any other error means the lookup itself failed.
+	for _, e := range out.Errors {
+		if e.Type != "NOT_FOUND" {
+			return "", false, fmt.Errorf("GitHub GraphQL node lookup: %s error", truncate(e.Type, maxMessageRunes))
+		}
+	}
+	return "", false, nil
+}
+
 // appJWT signs the short-lived JWT that authenticates as the App itself.
 // GitHub accepts at most 10 minutes; iat is backdated for clock drift.
 func (c *Client) appJWT(app App) (string, error) {

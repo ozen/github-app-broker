@@ -33,8 +33,9 @@ It is not part of iron-proxy or affiliated with its authors.
 ## How a request is handled
 
 iron-proxy terminates TLS, then sends the broker each request's method, URL,
-headers and client address. It doesn't send the body, so large pushes stream
-through untouched. The broker:
+headers and client address. It sends the body only for GraphQL requests,
+which go through a transform of their own, so large pushes stream through
+untouched. The broker:
 
 1. **Finds the caller.** A caller is recognized by the addresses it connects
    from, by a placeholder token it sends in its `Authorization` header, or by
@@ -48,8 +49,14 @@ through untouched. The broker:
 3. **Picks a grant.** For a repository in one of the caller's grants, it
    replaces the request's `Authorization` and `Cookie` headers with that
    grant's token: HTTP Basic for git on `github.com`, `Bearer` for the API.
-   For API requests that name no repository, such as GraphQL, it uses the
-   caller's only grant, or its `default_owner`'s.
+   For an API request that names no repository, it uses the grant of the
+   owner the request names: in its path, as `/orgs/OWNER/...` and
+   `/users/OWNER/...` do, in a search's `repo:OWNER/NAME`, `org:`, `user:`
+   and `owner:` qualifiers, as `gh search` sends them, or, for GraphQL, in
+   its body; see [GraphQL](#graphql). A request naming no owner the caller
+   has a grant for, such as `/user`, gets the caller's only grant, or its
+   `default_owner`'s, and one naming several is rejected with 400, since no
+   token covers them all.
 4. **Removes credentials otherwise.** A repository outside the grants is
    forwarded without `Authorization` and `Cookie` headers, so public
    repositories still work and private ones return 404.
@@ -70,8 +77,40 @@ credentials. The response tells the caller GitHub's status code but nothing
 GitHub said; the broker's log has the details.
 
 Each decision is added to iron-proxy's audit log as annotations: `caller`,
-`target`, `decision`, `owner` and `token_expires_at`. Tokens never appear in
-the annotations or in the broker's logs.
+`target`, `decision`, `owner` and `token_expires_at`, and, for API requests
+that name no repository, `owner_from`: `request` or `default`. Tokens never appear in the annotations
+or in the broker's logs.
+
+### GraphQL
+
+GraphQL requests all go to `api.github.com/graphql`, so the URL can't say
+which owner's token a request needs, and an installation token covers one
+owner. For a caller with grants for several owners, the broker reads the
+body, in its variables and in the string arguments written into the query:
+
+- **Owners named outright.** `owner:` arguments, as in
+  `repository(owner: "my-org", name: "api")`, which is how `gh pr view`,
+  `gh pr list` and `gh issue list` ask; `repositoryNameWithOwner:` and
+  `nameWithOwner:`, which hold `OWNER/NAME`; and the `repo:OWNER/NAME`,
+  `org:`, `user:` and `owner:` qualifiers of search queries.
+- **Node IDs.** Changes name the repository, pull request or issue by its ID,
+  as in `createPullRequest(input: {repositoryId: "R_kgDO..."})`, which
+  `gh pr create` sends. The broker looks each one up on GitHub with the
+  caller's tokens, which only see their own repositories, and remembers the
+  owner for an hour. It reads IDs from arguments and input fields whose names
+  end in `id` or `ids`, at most 16 per request.
+
+Text in other strings, such as a comment's body, doesn't count, and neither do
+owners the caller has no grant for: GitHub shows their public repositories to
+any token. As for other requests, one granted owner gets that owner's grant,
+none gets the default grant, and several are rejected. If a lookup fails,
+the request is rejected with 502 rather than guess. A caller with one grant
+always gets it, without any of this.
+
+iron-proxy reads a body for a transform only up to its
+`max_request_body_bytes`, 1 MiB by default, and would forward it cut off
+there, with a `Content-Length` to match. The broker compares the body with
+the request's own `Content-Length` and rejects a cut-off request with 413.
 
 ## Security model
 
@@ -84,6 +123,8 @@ the annotations or in the broker's logs.
 - **Policy lives in configuration.** The code has no built-in rules. Callers,
   their repositories and their permissions are in the configuration file,
   and the App's installations on GitHub set the outer limit.
+- **Reading GraphQL bodies grants nothing.** The owners and IDs a request
+  names only choose among the caller's own grants.
 - **Every token is limited.** Each grant lists its repositories and
   permissions explicitly. There is no "all repositories" option. The broker
   looks up the App's installation on each grant's owner and checks that it
@@ -139,6 +180,7 @@ on the repositories callers may use.
 # /etc/github-app-broker/config.yaml
 listen: /run/github-app-broker/broker.sock
 socket_mode: "0660"              # the socket's group should be iron-proxy's
+graphql_bodies: true             # iron-proxy sends GraphQL bodies; see step 4
 
 apps:
   agents:
@@ -162,7 +204,7 @@ callers:
 
   ci-runner:                     # a container, recognized by its placeholder
     token_file: /etc/github-app-broker/ci-runner.token
-    default_owner: my-org        # for GraphQL, since it has two grants
+    default_owner: my-org        # for requests naming no owner, since it has two grants
     grants:
       - app: agents
         owner: my-user
@@ -180,12 +222,13 @@ Reference:
 |---|---|
 | `listen` | Absolute path of the Unix socket iron-proxy connects to |
 | `socket_mode` | The socket's mode, in octal. Default `0660` |
+| `graphql_bodies` | `true` when iron-proxy sends GraphQL requests, bodies included, through a transform of their own (step 4). The broker then leaves the copies from the other transform alone |
 | `github.api_url` | GitHub's API. Default `https://api.github.com` |
 | `apps.NAME.client_id` or `app_id` | The App. GitHub recommends the client ID |
 | `apps.NAME.private_key_file` | The App's private key, PKCS #1 as GitHub generates it, or PKCS #8 |
 | `callers.NAME.sources` | Addresses or CIDR ranges the caller connects from |
 | `callers.NAME.token_file` | A file holding the caller's placeholder: at least 24 characters, random |
-| `callers.NAME.default_owner` | The grant for requests that name no repository, when there are several |
+| `callers.NAME.default_owner` | The grant for requests that name no repository or owner, when there are several |
 | `callers.NAME.grants[].app` | The App installed on `owner` |
 | `callers.NAME.grants[].owner` | The user or organization. One grant per owner |
 | `callers.NAME.grants[].repositories` | Repository names, without the owner. The App's installation is looked up from the first one |
@@ -231,13 +274,23 @@ socket.
 
 ### 4. Configure iron-proxy
 
-Add the broker after the allowlist, for the GitHub hosts:
+Add the broker after the allowlist, twice: once for GraphQL requests, with
+their bodies, and once for the GitHub hosts, without:
 
 ```yaml
 transforms:
   - name: allowlist
     config:
       domains: [github.com, api.github.com, uploads.github.com]
+  - name: grpc
+    config:
+      name: github-app-broker-graphql
+      target: unix:///run/github-app-broker/broker.sock
+      send_request_body: true
+      rules:
+        - host: api.github.com
+          methods: [POST]
+          paths: [/graphql]
   - name: grpc
     config:
       name: github-app-broker
@@ -247,6 +300,12 @@ transforms:
         - host: api.github.com
         - host: uploads.github.com
 ```
+
+The second transform matches GraphQL requests too; with `graphql_bodies:
+true`, the broker leaves those alone. Don't send bodies for the other
+requests: iron-proxy would hold each one in memory, up to its
+`max_request_body_bytes`, and cut off the rest, pushes included. Without the
+first transform and `graphql_bodies`, GraphQL requests get the default grant.
 
 iron-proxy must run in its default `mitm` TLS mode, since the broker reads
 and rewrites headers. iron-proxy always runs a plain-HTTP listener too; the
@@ -283,7 +342,8 @@ go test -race ./...
 ```
 
 The end-to-end test runs the broker behind a real iron-proxy against the
-real GitHub, with fake tokens, and checks how GitHub answers:
+real GitHub, with fake tokens, and checks how GitHub answers, and which
+owner each GraphQL request was given in iron-proxy's audit log:
 
 ```sh
 IRON_PROXY_BIN=/path/to/iron-proxy go test -tags e2e ./e2e

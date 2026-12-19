@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -52,6 +53,8 @@ func (s *Service) TransformRequest(ctx context.Context, in *transformv1.Transfor
 		SNI:           in.GetContext().GetSni(),
 		RemoteAddr:    r.GetRemoteAddr(),
 		Authorization: headerValues(r.GetHeaders(), "Authorization"),
+		Body:          r.GetBody(),
+		ContentLength: contentLength(r.GetHeaders()),
 	})
 	resp := &transformv1.TransformRequestResponse{
 		Action:      transformv1.TransformAction_TRANSFORM_ACTION_CONTINUE,
@@ -108,6 +111,19 @@ func headerValues(headers map[string]*transformv1.HeaderValues, name string) []s
 		}
 	}
 	return values
+}
+
+// contentLength returns a request's Content-Length, or 0 without a valid one.
+func contentLength(headers map[string]*transformv1.HeaderValues) int64 {
+	values := headerValues(headers, "Content-Length")
+	if len(values) != 1 {
+		return 0
+	}
+	n, err := strconv.ParseInt(values[0], 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
 }
 
 func isCredentialHeader(name string) bool {
