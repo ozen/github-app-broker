@@ -64,6 +64,37 @@ func TestParseGraphQL(t *testing.T) {
 			name: "variable definitions and aliases aren't values",
 			body: `{"query":"query($owner: String!) { owner: viewer { login } }"}`,
 		},
+		{
+			name:   "variables named apart from the arguments they're passed as",
+			body:   `{"query":"query($_0_owner:String! $_0_name:String!){ repository(owner:$_0_owner name:$_0_name){ id } }","variables":{"_0_owner":"Qrambo","_0_name":"platform"}}`,
+			owners: []string{"qrambo"},
+		},
+		{
+			name:   "variables passed as input fields, in lists and as search queries",
+			body:   `{"query":"query($a: ID!, $b: [ID!]!, $c: String!, $d: String!, $e: String!) { node(id: $a) { id } nodes(ids: [\"I_kwDOA\", $a, \"I_kwDOB\"]) { id } more: nodes(ids: $b) { id } search(query: $c, type: ISSUE, first: 1) { issueCount } createCommitOnBranch(input: {branch: {repositoryNameWithOwner: $d}}) { clientMutationId } x: repositoryOwner(login: $e) { id } y: repository(owner: $e, name: \"n\") { id } }","variables":{"a":"PR_kwDOUAvWEs8AAAAB","b":["U_kgDOAAAAAQ"],"c":"org:ozen-org","d":"Ozen/infra","e":"someone"}}`,
+			owners: []string{"ozen", "ozen-org", "someone"},
+			ids:    []string{"PR_kwDOUAvWEs8AAAAB", "U_kgDOAAAAAQ", "I_kwDOA", "I_kwDOB"},
+		},
+		{
+			name: "a variable the query doesn't pass names nothing by its value",
+			body: `{"query":"query($_0_owner: String!) { viewer { login } }","variables":{"_0_owner":"qrambo"}}`,
+		},
+		{
+			name:   "variables the request doesn't send take their defaults",
+			body:   `{"query":"query($o: String! = \"Qrambo\", $ids: [ID!]! = [\"I_kwDOA\", \"I_kwDOB\"], $q: String = \"org:ozen-org\" @deprecated, $n: Int = 5) { repository(owner: $o, name: \"platform\") { id } nodes(ids: $ids) { id } search(query: $q, type: ISSUE, first: $n) { issueCount } }"}`,
+			owners: []string{"ozen-org", "qrambo"},
+			ids:    []string{"I_kwDOA", "I_kwDOB"},
+		},
+		{
+			name:   "a sent value overrides the default, even null",
+			body:   `{"query":"query($o: String = \"ozen\", $p: String = \"ozen-org\") { a: repository(owner: $o, name: \"x\") { id } b: repository(owner: $p, name: \"y\") { id } }","variables":{"o":"qrambo","p":null}}`,
+			owners: []string{"qrambo"},
+		},
+		{
+			name:   "defaults in several operations all count",
+			body:   `{"query":"query A($o: String = \"ozen\") { repository(owner: $o, name: \"x\") { id } } query B($o: String = \"qrambo\") { repository(owner: $o, name: \"y\") { id } }","operationName":"A"}`,
+			owners: []string{"ozen", "qrambo"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
