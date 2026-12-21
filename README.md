@@ -100,6 +100,11 @@ body, in its variables and in the string arguments written into the query:
   owner for an hour. It reads IDs from arguments and input fields whose names
   end in `id` or `ids`, at most 16 per request.
 
+A variable counts as the argument it is passed as, whatever it is called, so
+`repository(owner: $_0_owner, ...)` names the owner in `$_0_owner`. A
+variable the request doesn't send counts by the default its definition
+gives, as in `query($owner: String = "my-org")`.
+
 Text in other strings, such as a comment's body, doesn't count, and neither do
 owners the caller has no grant for: GitHub shows their public repositories to
 any token. As for other requests, one granted owner gets that owner's grant,

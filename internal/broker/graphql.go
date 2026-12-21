@@ -200,8 +200,12 @@ type graphQLRefs struct {
 //   - query: and q: hold search queries, whose repo:OWNER/NAME, org:, user:
 //     and owner: qualifiers name owners.
 //
-// Text inside other strings, such as a comment's body, doesn't count. ok is
-// false when the body isn't a JSON object with a string query.
+// A variable is read under its own name and under the name of each argument
+// or input field the query passes it as, so $_0_owner names an owner in
+// repository(owner: $_0_owner). A variable the request doesn't send takes
+// the default its definition gives, as in ($owner: String = "my-org"). Text
+// inside other strings, such as a comment's body, doesn't count. ok is false
+// when the body isn't a JSON object with a string query.
 func parseGraphQL(body []byte) (refs graphQLRefs, ok bool) {
 	var req struct {
 		Query     string          `json:"query"`
@@ -217,14 +221,63 @@ func parseGraphQL(body []byte) (refs graphQLRefs, ok bool) {
 	if json.Unmarshal(vars, &encoded) == nil {
 		vars = json.RawMessage(encoded)
 	}
-	var v any
-	if len(vars) > 0 && json.Unmarshal(vars, &v) == nil {
-		refs.walk("", v, 0)
+	var sent map[string]any
+	if json.Unmarshal(vars, &sent) != nil {
+		sent = nil
 	}
-	if toks, ok := lexGraphQL(req.Query); ok {
-		refs.scan(toks)
+	// A query with an unterminated string has no tokens, so its variables
+	// are read by their own names only.
+	toks, _ := lexGraphQL(req.Query)
+	q := readQuery(toks)
+	refs.walkVariables(withDefaults(sent, q.defaults), q.passed)
+	for _, a := range q.literals {
+		refs.add(a.name, a.value)
 	}
 	return refs, true
+}
+
+// withDefaults returns the values of a request's variables: the ones it
+// sends, and for the rest, the defaults their definitions give. A sent value
+// overrides the default even when it is null. A variable defined with a
+// default in several of the query's operations gets them all, as a list.
+func withDefaults(sent map[string]any, defaults []gqlArg) map[string]any {
+	vars := maps.Clone(sent)
+	if vars == nil {
+		vars = map[string]any{}
+	}
+	for _, d := range defaults {
+		if _, ok := sent[d.name]; ok {
+			continue
+		}
+		list, _ := vars[d.name].([]any)
+		vars[d.name] = append(list, d.value)
+	}
+	return vars
+}
+
+// walkVariables reads a request's variables, each under its own name and
+// under the names the query passes it as. It reads a variable once per kind
+// of name, since names of one kind read it alike, so passing a variable
+// many times costs no more than passing it once.
+func (r *graphQLRefs) walkVariables(vars map[string]any, passed []gqlArg) {
+	passedAs := map[string][]string{}
+	for _, p := range passed {
+		passedAs[p.value] = append(passedAs[p.value], p.name)
+	}
+	for _, name := range slices.Sorted(maps.Keys(vars)) {
+		value := vars[name]
+		r.walk(name, value, 1)
+		// The walk under the variable's own name read the fields of any
+		// object in it, under their own names. Another name can only read
+		// its strings, and one of another kind reads none.
+		read := map[valueKind]bool{kindOf(name): true, otherValue: true}
+		for _, key := range passedAs[name] {
+			if k := kindOf(key); !read[k] {
+				read[k] = true
+				r.walk(key, value, 1)
+			}
+		}
+	}
 }
 
 // walk reads the strings in a request's variables, each under the name of
@@ -248,41 +301,132 @@ func (r *graphQLRefs) walk(key string, v any, depth int) {
 	}
 }
 
-// scan reads the string arguments and input fields written into a query:
-// NAME: "value" and NAME: ["value", ...].
-func (r *graphQLRefs) scan(toks []gqlToken) {
+// gqlArg is a named value written into a query.
+type gqlArg struct {
+	name string
+	// value is a string's value, or a variable's name without the $.
+	value string
+}
+
+// queryValues are the values written into a query.
+type queryValues struct {
+	// literals are the strings passed as arguments and input fields, each
+	// with the argument's or field's name: NAME: "value".
+	literals []gqlArg
+	// passed are the variables passed as arguments and input fields, each
+	// with the argument's or field's name: NAME: $var.
+	passed []gqlArg
+	// defaults are the strings variable definitions give as defaults, each
+	// with the variable's name: ($var: Type = "value"). An object's fields
+	// are among the literals, with their own names.
+	defaults []gqlArg
+}
+
+// readQuery reads the values written into a query: strings and variables,
+// and lists of those, NAME: ["value", $var, ...], passed as arguments and
+// input fields, and the defaults of variable definitions.
+func readQuery(toks []gqlToken) queryValues {
+	var q queryValues
 	colon := gqlToken{gqlPunct, ":"}
+	dollar := gqlToken{gqlPunct, "$"}
 	open := gqlToken{gqlPunct, "["}
-	for i := 0; i+2 < len(toks); i++ {
-		if toks[i].kind != gqlName || toks[i+1] != colon {
-			continue
-		}
-		key, value := toks[i].text, toks[i+2]
+	closing := gqlToken{gqlPunct, "]"}
+	bang := gqlToken{gqlPunct, "!"}
+	equals := gqlToken{gqlPunct, "="}
+	// value reads the string or variable at toks[j], adding a string to
+	// strs, and returns the index after it, or j when neither is there.
+	value := func(strs *[]gqlArg, name string, j int) int {
 		switch {
-		case value.kind == gqlString:
-			r.add(key, value.text)
-		case value == open:
-			for j := i + 3; j < len(toks) && toks[j].kind == gqlString; j++ {
-				r.add(key, toks[j].text)
+		case j < len(toks) && toks[j].kind == gqlString:
+			*strs = append(*strs, gqlArg{name, toks[j].text})
+			return j + 1
+		case j+1 < len(toks) && toks[j] == dollar && toks[j+1].kind == gqlName:
+			q.passed = append(q.passed, gqlArg{name, toks[j+1].text})
+			return j + 2
+		}
+		return j
+	}
+	// values reads the string or variable at toks[j], or the list of them.
+	values := func(strs *[]gqlArg, name string, j int) {
+		if j >= len(toks) || toks[j] != open {
+			value(strs, name, j)
+			return
+		}
+		for j++; ; {
+			next := value(strs, name, j)
+			if next == j {
+				return
 			}
+			j = next
 		}
 	}
+	for i := 0; i+2 < len(toks); i++ {
+		switch {
+		case toks[i] == dollar && toks[i+1].kind == gqlName && toks[i+2] == colon:
+			// A variable definition, $var: Type = default: elsewhere,
+			// a variable is never followed by a colon.
+			name := toks[i+1].text
+			j := i + 3
+			for j < len(toks) && (toks[j].kind == gqlName || toks[j] == open || toks[j] == closing || toks[j] == bang) {
+				j++
+			}
+			if j < len(toks) && toks[j] == equals {
+				values(&q.defaults, name, j+1)
+			}
+			// Go on from the type, so an object default's fields are
+			// read as literals.
+			i += 2
+		case toks[i].kind == gqlName && toks[i+1] == colon:
+			values(&q.literals, toks[i].text, i+2)
+		}
+	}
+	return q
+}
+
+// valueKind is what a string names, by the name of the argument or field
+// that holds it.
+type valueKind int
+
+const (
+	otherValue valueKind = iota
+	// ownerValue is an owner's login, as owner: holds.
+	ownerValue
+	// nameWithOwnerValue is OWNER/NAME, as nameWithOwner: and
+	// repositoryNameWithOwner: hold.
+	nameWithOwnerValue
+	// searchValue is a search query, as query:, q: and searchQuery: hold.
+	searchValue
+	// nodeIDValue is a node ID, as names ending in "id" or "ids" hold.
+	nodeIDValue
+)
+
+func kindOf(key string) valueKind {
+	switch key = strings.ToLower(key); {
+	case key == "owner":
+		return ownerValue
+	case key == "namewithowner" || key == "repositorynamewithowner":
+		return nameWithOwnerValue
+	case key == "query" || key == "q" || key == "searchquery":
+		return searchValue
+	case isIDKey(key):
+		return nodeIDValue
+	}
+	return otherValue
 }
 
 func (r *graphQLRefs) add(key, value string) {
-	key = strings.ToLower(key)
-	switch {
-	case key == "owner":
+	switch kindOf(key) {
+	case ownerValue:
 		r.addOwner(value)
-	case key == "namewithowner" || key == "repositorynamewithowner":
+	case nameWithOwnerValue:
 		owner, _, _ := strings.Cut(value, "/")
 		r.addOwner(owner)
-	case key == "query" || key == "q" || key == "searchquery":
+	case searchValue:
 		for _, owner := range searchOwners(value) {
 			r.addOwner(owner)
 		}
-	case isIDKey(key) && looksLikeNodeID(value):
-		if !r.seen[value] {
+	case nodeIDValue:
+		if looksLikeNodeID(value) && !r.seen[value] {
 			r.seen[value] = true
 			r.ids = append(r.ids, value)
 		}

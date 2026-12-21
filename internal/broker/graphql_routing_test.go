@@ -121,6 +121,13 @@ func TestGraphQLRouting(t *testing.T) {
 			ownerFrom: "request",
 		},
 		{
+			name:      "a variable names the owner whatever it is called",
+			addr:      dev3Addr,
+			body:      `{"query":"query($_0_owner:String! $_0_name:String!){ repository(owner:$_0_owner name:$_0_name){ id } }","variables":{"_0_owner":"ozen-org","_0_name":"api"}}`,
+			owner:     "ozen-org",
+			ownerFrom: "request",
+		},
+		{
 			name:      "a query naming nothing gets the default grant",
 			addr:      dev3Addr,
 			body:      `{"query":"{ viewer { login } }"}`,
